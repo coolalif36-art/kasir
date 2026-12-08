@@ -147,6 +147,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // Store settings state
   const [storeForm, setStoreForm] = useState({
     name: store.name,
+    tagline: store.tagline ?? 'Toko Buku & ATK',
     address: store.address,
     phone: store.phone,
     taxRate: store.taxRate,
@@ -193,6 +194,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   useEffect(() => {
     setStoreForm({
       name: store.name,
+      tagline: store.tagline ?? 'Toko Buku & ATK',
       address: store.address,
       phone: store.phone,
       taxRate: store.taxRate,
@@ -306,6 +308,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       await updateStoreSettingsApi({
         name: storeForm.name.trim(),
+        tagline: storeForm.tagline.trim(),
         address: storeForm.address.trim(),
         phone: storeForm.phone.trim(),
         taxRate: Number(storeForm.taxRate) || 0,
@@ -922,6 +925,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   required
                   value={storeForm.name}
                   onChange={(e) => setStoreForm({ ...storeForm, name: e.target.value })}
+                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-2 text-sm text-zinc-900 dark:text-zinc-100 focus:border-brand-600 focus:outline-none"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                  Subjudul Header Sidebar / Tagline Toko
+                </label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={storeForm.tagline}
+                  onChange={(e) => setStoreForm({ ...storeForm, tagline: e.target.value })}
+                  placeholder="Contoh: Toko Buku & ATK (kosongkan jika tidak ingin ditampilkan)"
                   className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-2 text-sm text-zinc-900 dark:text-zinc-100 focus:border-brand-600 focus:outline-none"
                 />
               </div>

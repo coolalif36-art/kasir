@@ -204,6 +204,7 @@ export interface LabelTemplate {
 
 export interface StoreConfig {
   name: string;
+  tagline?: string;
   address: string;
   phone: string;
   taxRate: number;

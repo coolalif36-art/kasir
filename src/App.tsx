@@ -672,7 +672,11 @@ export default function App() {
             <div className="truncate text-sm font-bold tracking-tight text-white font-[var(--font-display)]">
               {workspace.store.name}
             </div>
-            <div className="truncate text-[11px] text-zinc-400">KasirNusa Buku &amp; ATK</div>
+            {(workspace.store.tagline ?? 'Toko Buku & ATK').trim() && (
+              <div className="truncate text-[11px] text-zinc-400">
+                {(workspace.store.tagline ?? 'Toko Buku & ATK').trim()}
+              </div>
+            )}
           </div>
         </div>
 
@@ -693,8 +697,15 @@ export default function App() {
                 <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand-600 text-white">
                   <BookOpen className="h-4 w-4" />
                 </div>
-                <div className="truncate text-sm font-bold text-white font-[var(--font-display)]">
-                  {workspace.store.name}
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-bold text-white font-[var(--font-display)]">
+                    {workspace.store.name}
+                  </div>
+                  {(workspace.store.tagline ?? 'Toko Buku & ATK').trim() && (
+                    <div className="truncate text-[11px] text-zinc-400">
+                      {(workspace.store.tagline ?? 'Toko Buku & ATK').trim()}
+                    </div>
+                  )}
                 </div>
               </div>
               <button

@@ -2878,6 +2878,7 @@ export async function updateTransactionApi(
 // =========================================================================
 export async function updateStoreSettingsApi(payload: {
   name: string;
+  tagline?: string;
   address: string;
   phone: string;
   taxRate: number;
@@ -2891,6 +2892,7 @@ export async function updateStoreSettingsApi(payload: {
   db.store = {
     ...db.store,
     name: cleanStr(payload.name, 120) || db.store.name,
+    tagline: payload.tagline !== undefined ? cleanStr(payload.tagline, 80) : db.store.tagline,
     address: cleanStr(payload.address, 250),
     phone: cleanStr(payload.phone, 40),
     taxRate: cleanNum(payload.taxRate, 0, 50),
