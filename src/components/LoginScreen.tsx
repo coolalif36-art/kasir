@@ -2,11 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   BookOpen,
-  CheckCircle2,
   Eye,
   EyeOff,
   Lock,
-  Mail,
   Moon,
   Sun,
   Upload,
@@ -17,11 +15,8 @@ import { BootstrapPayload } from '../types/pos';
 import {
   fetchAuthStatus,
   loginWithCredentials,
-  loginWithSupabaseToken,
-  setSessionTokenProvider,
   setupOwnerAccount,
 } from '../lib/apiClient';
-import { getSupabaseClient } from '../lib/supabase';
 import { ThemeMode } from '../lib/theme';
 import heroCounterImage from '../assets/images/toko_buku_atk_counter_1796522486247.jpg';
 
@@ -31,7 +26,7 @@ interface LoginScreenProps {
   onAuthenticated: (payload: BootstrapPayload) => void;
 }
 
-type AuthTab = 'cloud_login' | 'cloud_register' | 'staff_login';
+type AuthTab = 'login' | 'register_owner';
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
   mode,
@@ -40,12 +35,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 }) => {
   const [checking, setChecking] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
-  const [supabaseReady, setSupabaseReady] = useState(false);
-  const [authTab, setAuthTab] = useState<AuthTab>('cloud_login');
+  const [authTab, setAuthTab] = useState<AuthTab>('login');
   const [storeTitle, setStoreTitle] = useState('Toko Buku & ATK KasirNusa');
   const [imgFailed, setImgFailed] = useState(false);
 
-  const [email, setEmail] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -55,7 +48,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [backupFileInfo, setBackupFileInfo] = useState<{
     fileName: string;
     productsCount: number;
@@ -66,19 +58,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
   useEffect(() => {
     let active = true;
-    Promise.all([fetchAuthStatus(), getSupabaseClient()])
-      .then(([status, sbClient]) => {
+    fetchAuthStatus()
+      .then((status) => {
         if (!active) return;
-        const sbEnabled = Boolean(status.supabaseEnabled && sbClient);
         setNeedsSetup(status.needsSetup);
-        setSupabaseReady(sbEnabled);
         if (status.storeName) setStoreTitle(status.storeName);
-        setAuthTab(status.needsSetup ? 'cloud_register' : 'cloud_login');
+        setAuthTab(status.needsSetup ? 'register_owner' : 'login');
       })
       .catch(() => {
         if (!active) return;
         setNeedsSetup(false);
-        setAuthTab('cloud_login');
+        setAuthTab('login');
       })
       .finally(() => {
         if (active) setChecking(false);
@@ -91,7 +81,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const switchTab = (next: AuthTab) => {
     setAuthTab(next);
     setErrorMsg(null);
-    setInfoMsg(null);
   };
 
   const handleSelectBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -101,17 +90,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as Record<string, unknown>;
-      const dataObj = (parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed) as Record<
-        string,
-        unknown
-      >;
+      const dataObj = (
+        parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed
+      ) as Record<string, unknown>;
       if (
         !dataObj?.store ||
         typeof dataObj.store !== 'object' ||
         !Array.isArray(dataObj.products) ||
         !Array.isArray(dataObj.transactions)
       ) {
-        throw new Error('File backup tidak lengkap (wajib memuat data toko, produk, dan transaksi).');
+        throw new Error(
+          'File backup tidak lengkap (wajib memuat data toko, produk, dan transaksi).'
+        );
       }
       const backupStoreName =
         typeof (dataObj.store as { name?: unknown }).name === 'string'
@@ -134,118 +124,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
   };
 
-  const handleSupabaseLogin = async (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
     setErrorMsg(null);
-    setInfoMsg(null);
-    try {
-      const supabase = await getSupabaseClient();
-      if (!supabase) {
-        throw new Error(
-          'Supabase belum terhubung. Tambahkan environment variable VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY (atau SUPABASE_URL & SUPABASE_ANON_KEY) di Vercel lalu lakukan Redeploy.'
-        );
-      }
-
-      const { data, error } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
-        password,
-      });
-
-      if (error || !data.session?.access_token) {
-        throw new Error(error?.message || 'Email atau kata sandi tidak valid.');
-      }
-
-      setSessionTokenProvider(async () => {
-        const { data: refreshed } = await supabase.auth.getSession();
-        return refreshed.session?.access_token ?? null;
-      });
-
-      const res = await loginWithSupabaseToken(data.session.access_token, {
-        storeName: needsSetup ? storeName : undefined,
-        restoreBackup: needsSetup ? backupFileInfo?.rawPayload : undefined,
-      });
-      onAuthenticated(res.data);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal masuk dengan akun email.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleSupabaseRegister = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (password !== confirmPassword) {
-      setErrorMsg('Konfirmasi kata sandi tidak cocok.');
-      return;
-    }
-    setSubmitting(true);
-    setErrorMsg(null);
-    setInfoMsg(null);
-    try {
-      const supabase = await getSupabaseClient();
-      if (!supabase) {
-        throw new Error(
-          'Supabase belum terhubung. Tambahkan environment variable VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY (atau SUPABASE_URL & SUPABASE_ANON_KEY) di Vercel lalu lakukan Redeploy.'
-        );
-      }
-
-      const { data, error } = await supabase.auth.signUp({
-        email: email.trim(),
-        password,
-        options: {
-          data: {
-            display_name: displayName.trim() || email.trim().split('@')[0],
-          },
-        },
-      });
-
-      if (error) {
-        throw new Error(error.message);
-      }
-
-      if (data.session?.access_token) {
-        setSessionTokenProvider(async () => {
-          const { data: refreshed } = await supabase.auth.getSession();
-          return refreshed.session?.access_token ?? null;
-        });
-
-        const res = await loginWithSupabaseToken(data.session.access_token, {
-          storeName: needsSetup ? storeName : undefined,
-          displayName: displayName.trim() || undefined,
-          restoreBackup: needsSetup ? backupFileInfo?.rawPayload : undefined,
-        });
-        onAuthenticated(res.data);
-        return;
-      }
-
-      setInfoMsg(
-        'Pendaftaran pemilik berhasil. Silakan cek kotak masuk email Anda untuk konfirmasi akun, lalu masuk melalui tab Login Pemilik.'
-      );
-      setAuthTab('cloud_login');
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal mendaftarkan akun baru.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleStaffLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSubmitting(true);
-    setErrorMsg(null);
-    setInfoMsg(null);
     try {
       const res = await loginWithCredentials({ username, password });
       onAuthenticated(res.data);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Login gagal.');
+      setErrorMsg(err instanceof Error ? err.message : 'Username atau kata sandi tidak valid.');
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleLocalSetup = async (e: React.FormEvent) => {
+  const handleRegisterOwner = async (e: React.FormEvent) => {
     e.preventDefault();
     if (password !== confirmPassword) {
       setErrorMsg('Konfirmasi kata sandi tidak cocok.');
@@ -253,7 +146,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
     setSubmitting(true);
     setErrorMsg(null);
-    setInfoMsg(null);
     try {
       const res = await setupOwnerAccount({
         username,
@@ -264,7 +156,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       });
       onAuthenticated(res.data);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal membuat akun pemilik.');
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal mendaftarkan akun pemilik.');
     } finally {
       setSubmitting(false);
     }
@@ -349,8 +241,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </h1>
             <p className="text-sm sm:text-base text-zinc-600 dark:text-zinc-400 leading-relaxed max-w-xl">
               {needsSetup
-                ? 'Daftarkan akun Pemilik Toko menggunakan Email & Kata Sandi untuk mengelola katalog ISBN, penjualan eceran maupun pak/lusin/rim, pembelian distributor, dan stok opname per rak.'
-                : 'Pemilik Toko dapat masuk atau mendaftar dengan Email & Kata Sandi. Staf kasir dan gudang dapat masuk lewat tab Staf / Kasir.'}
+                ? 'Daftarkan akun Pemilik pertama cukup dengan Username & Kata Sandi — tanpa perlu email. Langsung kelola katalog ISBN, multi-satuan grosir, dan stok rak.'
+                : 'Masuk menggunakan Username & Kata Sandi Pemilik Toko maupun Staf Kasir. Hak akses otomatis menyesuaikan peran Anda.'}
             </p>
           </div>
 
@@ -361,66 +253,49 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               </p>
             ) : (
               <>
-                <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/70 dark:border-zinc-800">
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/70 dark:border-zinc-800">
                   <button
                     type="button"
-                    onClick={() => switchTab('cloud_login')}
-                    className={`px-2 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                      authTab === 'cloud_login'
+                    onClick={() => switchTab('login')}
+                    className={`px-3 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                      authTab === 'login'
                         ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-xs'
                         : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
                     }`}
                   >
-                    Login Pemilik
+                    Masuk (Pemilik / Staf)
                   </button>
                   <button
                     type="button"
-                    onClick={() => switchTab('cloud_register')}
-                    className={`px-2 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                      authTab === 'cloud_register'
+                    onClick={() => switchTab('register_owner')}
+                    className={`px-3 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                      authTab === 'register_owner'
                         ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-xs'
                         : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
                     }`}
                   >
                     Daftar Pemilik
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => switchTab('staff_login')}
-                    className={`px-2 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                      authTab === 'staff_login'
-                        ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-xs'
-                        : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
-                    }`}
-                  >
-                    Staf / Kasir
-                  </button>
                 </div>
 
-                {infoMsg && (
-                  <div className="flex items-start gap-2 text-xs text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 rounded-xl px-3.5 py-2.5">
-                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
-                    <span>{infoMsg}</span>
-                  </div>
-                )}
-
-                {/* TAB 1: LOGIN PEMILIK (SUPABASE AUTH EMAIL & PASSWORD) */}
-                {authTab === 'cloud_login' && (
-                  <form onSubmit={handleSupabaseLogin} className="space-y-4">
+                {/* TAB 1: LOGIN USERNAME & PASSWORD (PEMILIK & STAF/KASIR) */}
+                {authTab === 'login' && (
+                  <form onSubmit={handleLogin} className="space-y-4">
                     <div className="space-y-1.5">
                       <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                        Email Pemilik Toko
+                        Username
                       </label>
                       <div className="relative">
-                        <Mail className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <User className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                         <input
-                          type="email"
                           required
-                          autoComplete="email"
-                          value={email}
-                          onChange={(e) => setEmail(e.target.value)}
-                          placeholder="pemilik@tokoanda.com"
-                          className="w-full pl-10 pr-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                          autoComplete="username"
+                          value={username}
+                          onChange={(e) =>
+                            setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_.-]/g, ''))
+                          }
+                          placeholder="Masukkan username pemilik atau kasir"
+                          className="w-full pl-10 pr-3.5 py-2.5 text-sm font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
                         />
                       </div>
                     </div>
@@ -451,8 +326,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       </div>
                     </div>
 
-                    {needsSetup && renderBackupRestorePicker()}
-
                     {errorMsg && (
                       <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl px-3.5 py-2.5">
                         {errorMsg}
@@ -464,26 +337,34 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       disabled={submitting}
                       className="w-full flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-brand-700 hover:bg-brand-800 active:scale-[0.99] rounded-xl transition-all duration-150 disabled:opacity-60"
                     >
-                      <span>{submitting ? 'Memverifikasi...' : 'Masuk Sebagai Pemilik'}</span>
+                      <span>{submitting ? 'Memverifikasi...' : 'Masuk ke Terminal Kasir'}</span>
                       <ArrowRight className="w-4 h-4" />
                     </button>
 
                     <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-zinc-100 dark:border-zinc-800/80 text-xs text-zinc-500 dark:text-zinc-400">
-                      <span>Belum punya akun pemilik?</span>
+                      <span>Baru pertama kali membuka toko?</span>
                       <button
                         type="button"
-                        onClick={() => switchTab('cloud_register')}
+                        onClick={() => switchTab('register_owner')}
                         className="font-semibold text-brand-700 dark:text-brand-400 hover:underline whitespace-nowrap"
                       >
-                        Daftar Pemilik Baru
+                        Daftar Pemilik
                       </button>
                     </div>
                   </form>
                 )}
 
-                {/* TAB 2: DAFTAR PEMILIK BARU (SUPABASE AUTH EMAIL & PASSWORD) */}
-                {authTab === 'cloud_register' && (
-                  <form onSubmit={handleSupabaseRegister} className="space-y-4">
+                {/* TAB 2: DAFTAR PEMILIK BARU (USERNAME & KATA SANDI - TANPA EMAIL) */}
+                {authTab === 'register_owner' && (
+                  <form onSubmit={handleRegisterOwner} className="space-y-4">
+                    {!needsSetup && (
+                      <div className="text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-xl px-3.5 py-2.5">
+                        Toko ini sudah memiliki akun Pemilik terdaftar. Untuk menambah akun kasir
+                        atau staf baru, silakan masuk sebagai Pemilik lalu buka{' '}
+                        <strong>Pengaturan &gt; Staf</strong>.
+                      </div>
+                    )}
+
                     <div className="space-y-1.5">
                       <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
                         Nama Toko Buku &amp; ATK *
@@ -514,18 +395,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
                     <div className="space-y-1.5">
                       <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                        Alamat Email *
+                        Username Pemilik *
                       </label>
                       <div className="relative">
-                        <Mail className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <User className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                         <input
-                          type="email"
                           required
-                          autoComplete="email"
-                          value={email}
-                          onChange={(e) => setEmail(e.target.value)}
-                          placeholder="pemilik@tokoanda.com"
-                          className="w-full pl-10 pr-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                          minLength={3}
+                          maxLength={40}
+                          autoComplete="username"
+                          value={username}
+                          onChange={(e) =>
+                            setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_.-]/g, ''))
+                          }
+                          placeholder="Contoh: admin atau pemilik"
+                          className="w-full pl-10 pr-3.5 py-2.5 text-sm font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
                         />
                       </div>
                     </div>
@@ -573,7 +457,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       Tampilkan kata sandi
                     </label>
 
-                    {needsSetup && renderBackupRestorePicker()}
+                    {renderBackupRestorePicker()}
 
                     {errorMsg && (
                       <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl px-3.5 py-2.5">
@@ -588,7 +472,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     >
                       <span>
                         {submitting
-                          ? 'Mendaftarkan Akun...'
+                          ? 'Mendaftarkan Pemilik...'
                           : backupFileInfo
                             ? 'Daftar & Pulihkan Data Toko'
                             : 'Daftar Pemilik & Masuk'}
@@ -597,200 +481,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     </button>
 
                     <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-zinc-100 dark:border-zinc-800/80 text-xs text-zinc-500 dark:text-zinc-400">
-                      <span>Sudah punya akun pemilik?</span>
+                      <span>Sudah punya akun?</span>
                       <button
                         type="button"
-                        onClick={() => switchTab('cloud_login')}
+                        onClick={() => switchTab('login')}
                         className="font-semibold text-brand-700 dark:text-brand-400 hover:underline whitespace-nowrap"
                       >
-                        Login Pemilik
+                        Masuk Sekarang
                       </button>
                     </div>
                   </form>
                 )}
-
-                {/* TAB 3: STAF / KASIR LOGIN (USERNAME & PASSWORD VIA SUPABASE RPC) */}
-                {authTab === 'staff_login' &&
-                  (needsSetup && !supabaseReady ? (
-                    <form onSubmit={handleLocalSetup} className="space-y-4">
-                      <div className="space-y-1.5">
-                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                          Nama Toko Buku &amp; ATK *
-                        </label>
-                        <input
-                          required
-                          maxLength={100}
-                          value={storeName}
-                          onChange={(e) => setStoreName(e.target.value)}
-                          placeholder="Contoh: Toko Buku & ATK Pelita Ilmu"
-                          className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                        />
-                      </div>
-                      <div className="space-y-1.5">
-                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                          Nama Lengkap Pemilik *
-                        </label>
-                        <input
-                          required
-                          maxLength={100}
-                          value={displayName}
-                          onChange={(e) => setDisplayName(e.target.value)}
-                          placeholder="Contoh: Ahmad Fauzi"
-                          className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                        />
-                      </div>
-                      <div className="space-y-1.5">
-                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                          Username Login *
-                        </label>
-                        <div className="relative">
-                          <User className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                          <input
-                            required
-                            minLength={3}
-                            maxLength={40}
-                            autoComplete="username"
-                            value={username}
-                            onChange={(e) =>
-                              setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_.-]/g, ''))
-                            }
-                            placeholder="admin"
-                            className="w-full pl-10 pr-3.5 py-2.5 text-sm font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                          />
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div className="space-y-1.5">
-                          <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                            Kata Sandi *
-                          </label>
-                          <input
-                            type={showPassword ? 'text' : 'password'}
-                            required
-                            minLength={6}
-                            autoComplete="new-password"
-                            value={password}
-                            onChange={(e) => setPassword(e.target.value)}
-                            placeholder="Min. 6 karakter"
-                            className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                          />
-                        </div>
-                        <div className="space-y-1.5">
-                          <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                            Ulangi Sandi *
-                          </label>
-                          <input
-                            type={showPassword ? 'text' : 'password'}
-                            required
-                            minLength={6}
-                            autoComplete="new-password"
-                            value={confirmPassword}
-                            onChange={(e) => setConfirmPassword(e.target.value)}
-                            placeholder="Konfirmasi"
-                            className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                          />
-                        </div>
-                      </div>
-
-                      <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={showPassword}
-                          onChange={(e) => setShowPassword(e.target.checked)}
-                          className="rounded border-zinc-300 dark:border-zinc-700 text-brand-700 focus:ring-brand-600"
-                        />
-                        Tampilkan kata sandi
-                      </label>
-
-                      {renderBackupRestorePicker()}
-
-                      {errorMsg && (
-                        <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl px-3.5 py-2.5">
-                          {errorMsg}
-                        </div>
-                      )}
-
-                      <button
-                        type="submit"
-                        disabled={submitting}
-                        className="w-full flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-brand-700 hover:bg-brand-800 active:scale-[0.99] rounded-xl transition-all duration-150 disabled:opacity-60"
-                      >
-                        <span>
-                          {submitting
-                            ? 'Menyiapkan Toko...'
-                            : backupFileInfo
-                              ? 'Buat Akun Lokal & Pulihkan Data'
-                              : 'Buat Akun Lokal (Mode Offline)'}
-                        </span>
-                        <ArrowRight className="w-4 h-4" />
-                      </button>
-                    </form>
-                  ) : (
-                    <form onSubmit={handleStaffLogin} className="space-y-4">
-                      <div className="space-y-1.5">
-                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                          Username Staf / Kasir
-                        </label>
-                        <div className="relative">
-                          <User className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                          <input
-                            required
-                            autoComplete="username"
-                            value={username}
-                            onChange={(e) => setUsername(e.target.value)}
-                            placeholder="Masukkan username staf / kasir"
-                            className="w-full pl-10 pr-3.5 py-2.5 text-sm font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="space-y-1.5">
-                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                          Kata Sandi
-                        </label>
-                        <div className="relative">
-                          <Lock className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                          <input
-                            type={showPassword ? 'text' : 'password'}
-                            required
-                            autoComplete="current-password"
-                            value={password}
-                            onChange={(e) => setPassword(e.target.value)}
-                            placeholder="Masukkan kata sandi"
-                            className="w-full pl-10 pr-10 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setShowPassword((prev) => !prev)}
-                            aria-label="Tampilkan sandi"
-                            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-                          >
-                            {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                          </button>
-                        </div>
-                      </div>
-
-                      {errorMsg && (
-                        <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl px-3.5 py-2.5">
-                          {errorMsg}
-                        </div>
-                      )}
-
-                      <button
-                        type="submit"
-                        disabled={submitting}
-                        className="w-full flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-brand-700 hover:bg-brand-800 active:scale-[0.99] rounded-xl transition-all duration-150 disabled:opacity-60"
-                      >
-                        <span>{submitting ? 'Memverifikasi...' : 'Masuk Sebagai Staf / Kasir'}</span>
-                        <ArrowRight className="w-4 h-4" />
-                      </button>
-
-                      <p className="text-xs text-zinc-500 dark:text-zinc-400 pt-2.5 border-t border-zinc-100 dark:border-zinc-800/80">
-                        Belum memiliki akun staf? Hubungi Pemilik Toko untuk pendaftaran username dan
-                        level hak akses Anda di menu Pengaturan &gt; Staf.
-                      </p>
-                    </form>
-                  ))}
               </>
             )}
           </div>

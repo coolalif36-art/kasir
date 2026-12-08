@@ -968,6 +968,96 @@ $$;
 
 grant execute on function public.kasirnusa_get_store_status() to anon, authenticated;
 
+-- 17.1b Daftar Pemilik Toko pertama kali via Username & Kata Sandi (tanpa email, atomic one-time lock)
+create or replace function public.kasirnusa_register_owner(
+  p_store_name text,
+  p_display_name text,
+  p_username text,
+  p_password text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_store_name text;
+  v_display_name text;
+  v_username text;
+  v_user_id text;
+  v_token text;
+begin
+  -- Kunci transaksi atomik agar pendaftaran pemilik pertama tidak bisa diperebutkan (race condition)
+  perform pg_advisory_xact_lock(hashtext('kasirnusa_owner_setup_kasirnusa_main'));
+
+  if exists (
+    select 1 from public.app_users
+    where store_id = 'kasirnusa_main' and active = true
+  ) then
+    raise exception 'Akun Pemilik untuk toko ini sudah terdaftar. Silakan masuk menggunakan username dan kata sandi Anda.';
+  end if;
+
+  v_store_name := left(trim(coalesce(p_store_name, '')), 100);
+  v_display_name := left(trim(coalesce(p_display_name, '')), 100);
+  v_username := left(lower(regexp_replace(trim(coalesce(p_username, '')), '[^a-z0-9_.-]', '', 'g')), 40);
+
+  if length(v_store_name) < 2 then
+    raise exception 'Nama toko minimal 2 karakter.';
+  end if;
+  if length(v_display_name) < 2 then
+    raise exception 'Nama lengkap pemilik minimal 2 karakter.';
+  end if;
+  if length(v_username) < 3 then
+    raise exception 'Username minimal 3 karakter (huruf, angka, titik, garis bawah, atau strip).';
+  end if;
+  if p_password is null or length(p_password) < 6 or length(p_password) > 128 then
+    raise exception 'Kata sandi minimal 6 karakter.';
+  end if;
+
+  insert into public.stores (id, name, address, phone, updated_at)
+  values ('kasirnusa_main', v_store_name, 'Jl. Pendidikan Raya No. 24, Bandung', '022-5550192', now())
+  on conflict (id) do update
+  set name = excluded.name,
+      updated_at = now();
+
+  v_user_id := 'usr_owner_' || encode(gen_random_bytes(6), 'hex');
+
+  insert into public.app_users (
+    id, store_id, username, display_name, role, branch_id, branch_name, password_hash, active, created_at, updated_at
+  ) values (
+    v_user_id,
+    'kasirnusa_main',
+    v_username,
+    v_display_name,
+    'owner',
+    null,
+    'Semua Cabang',
+    crypt(p_password, gen_salt('bf', 10)),
+    true,
+    now(),
+    now()
+  );
+
+  delete from public.staff_sessions where expires_at <= now();
+  v_token := encode(gen_random_bytes(32), 'hex');
+
+  insert into public.staff_sessions (token, store_id, user_id, expires_at)
+  values (v_token, 'kasirnusa_main', v_user_id, now() + interval '12 hours');
+
+  return jsonb_build_object(
+    'token', v_token,
+    'userId', v_user_id,
+    'username', v_username,
+    'displayName', v_display_name,
+    'role', 'owner',
+    'branchId', '',
+    'branchName', 'Semua Cabang'
+  );
+end;
+$$;
+
+grant execute on function public.kasirnusa_register_owner(text, text, text, text) to anon, authenticated;
+
 -- 17.2 Set password staf secara aman di database (bcrypt pgcrypto)
 create or replace function public.kasirnusa_set_user_password(
   p_user_id text,
@@ -986,7 +1076,7 @@ begin
     raise exception 'Kata sandi minimal 6 karakter.';
   end if;
 
-  -- Cek hak akses: pengguna Supabase Auth aktif (owner/manager) ATAU sesi staf owner/manager
+  -- Cek hak akses: pengguna Supabase Auth aktif (owner/manager) ATAU sesi owner/manager
   if auth.uid() is not null then
     select exists (
       select 1 from public.stores s
@@ -1025,7 +1115,7 @@ $$;
 
 grant execute on function public.kasirnusa_set_user_password(text, text, text) to anon, authenticated;
 
--- 17.3 Login Staf / Kasir via Username & Kata Sandi (memverifikasi hash bcrypt di Postgres)
+-- 17.3 Login Pemilik & Staf / Kasir via Username & Kata Sandi (verifikasi hash bcrypt di Postgres)
 create or replace function public.kasirnusa_staff_login(
   p_username text,
   p_password text
@@ -1057,7 +1147,7 @@ begin
     raise exception 'Username atau kata sandi tidak valid.';
   end if;
 
-  -- Bersihkan sesi kedaluwarsa & buat token sesi staf baru (berlaku 12 jam)
+  -- Bersihkan sesi kedaluwarsa & buat token sesi baru (berlaku 12 jam)
   delete from public.staff_sessions where expires_at <= now();
   v_token := encode(gen_random_bytes(32), 'hex');
 
@@ -1078,7 +1168,7 @@ $$;
 
 grant execute on function public.kasirnusa_staff_login(text, text) to anon, authenticated;
 
--- 17.4 Logout Staf (hapus token sesi)
+-- 17.4 Logout Sesi (hapus token sesi)
 create or replace function public.kasirnusa_staff_logout(p_token text)
 returns boolean
 language plpgsql
@@ -1093,7 +1183,7 @@ $$;
 
 grant execute on function public.kasirnusa_staff_logout(text) to anon, authenticated;
 
--- 17.5 Muat State Toko untuk Sesi Staf Terverifikasi
+-- 17.5 Muat State Toko untuk Sesi Terverifikasi
 create or replace function public.kasirnusa_staff_load_state(p_token text)
 returns jsonb
 language plpgsql
@@ -1113,7 +1203,7 @@ begin
   limit 1;
 
   if v_user_id is null then
-    raise exception 'Sesi staf telah berakhir. Silakan login kembali.';
+    raise exception 'Sesi login telah berakhir. Silakan login kembali.';
   end if;
 
   select st.payload into v_payload
@@ -1130,7 +1220,7 @@ $$;
 
 grant execute on function public.kasirnusa_staff_load_state(text) to anon, authenticated;
 
--- 17.6 Simpan State Toko untuk Sesi Staf Terverifikasi
+-- 17.6 Simpan State Toko untuk Sesi Terverifikasi (+ sinkronisasi tabel app_users khusus owner/manager)
 create or replace function public.kasirnusa_staff_save_state(
   p_token text,
   p_payload jsonb
@@ -1142,9 +1232,12 @@ set search_path = public, extensions
 as $$
 declare
   v_user_id text;
+  v_user_role text;
   v_store_name text;
+  v_item jsonb;
+  v_target_role text;
 begin
-  select ss.user_id into v_user_id
+  select ss.user_id, u.role into v_user_id, v_user_role
   from public.staff_sessions ss
   join public.app_users u on u.id = ss.user_id
   where ss.token = p_token
@@ -1153,17 +1246,24 @@ begin
   limit 1;
 
   if v_user_id is null then
-    raise exception 'Sesi staf telah berakhir. Silakan login kembali.';
+    raise exception 'Sesi login telah berakhir. Silakan login kembali.';
   end if;
 
   v_store_name := coalesce(p_payload->'store'->>'name', 'Toko Buku & ATK KasirNusa');
 
-  update public.stores
-  set name = v_store_name,
-      address = coalesce(p_payload->'store'->>'address', address),
-      phone = coalesce(p_payload->'store'->>'phone', phone),
-      updated_at = now()
-  where id = 'kasirnusa_main';
+  insert into public.stores (id, name, address, phone, updated_at)
+  values (
+    'kasirnusa_main',
+    v_store_name,
+    coalesce(p_payload->'store'->>'address', ''),
+    coalesce(p_payload->'store'->>'phone', ''),
+    now()
+  )
+  on conflict (id) do update
+  set name = excluded.name,
+      address = coalesce(nullif(excluded.address, ''), public.stores.address),
+      phone = coalesce(nullif(excluded.phone, ''), public.stores.phone),
+      updated_at = now();
 
   insert into public.store_states (id, store_id, payload, updated_at)
   values ('kasirnusa_main', 'kasirnusa_main', p_payload, now())
@@ -1171,9 +1271,52 @@ begin
   set payload = excluded.payload,
       updated_at = now();
 
+  -- Sinkronkan daftar staf ke public.app_users hanya jika pemanggil adalah owner/manager
+  -- Tanpa menimpa password_hash yang sudah tersimpan di database
+  if v_user_role in ('owner', 'manager') and jsonb_typeof(p_payload->'users') = 'array' then
+    for v_item in select * from jsonb_array_elements(p_payload->'users') loop
+      v_target_role := coalesce(v_item->>'role', 'cashier');
+      if v_target_role not in ('owner', 'manager', 'cashier', 'warehouse') then
+        v_target_role := 'cashier';
+      end if;
+      -- Manajer tidak boleh membuat/mengangkat akun menjadi owner
+      if v_user_role = 'manager' and v_target_role = 'owner' then
+        continue;
+      end if;
+
+      if coalesce(v_item->>'id', '') <> '' and coalesce(v_item->>'username', '') <> '' then
+        insert into public.app_users (
+          id, store_id, username, email, display_name, role, branch_id, branch_name, active, updated_at
+        ) values (
+          v_item->>'id',
+          'kasirnusa_main',
+          lower(trim(v_item->>'username')),
+          nullif(trim(coalesce(v_item->>'email', '')), ''),
+          coalesce(nullif(trim(coalesce(v_item->>'displayName', '')), ''), v_item->>'username'),
+          v_target_role,
+          nullif(trim(coalesce(v_item->>'branchId', '')), ''),
+          nullif(trim(coalesce(v_item->>'branchName', '')), ''),
+          coalesce((v_item->>'active')::boolean, true),
+          now()
+        )
+        on conflict (id) do update
+        set username = excluded.username,
+            email = excluded.email,
+            display_name = excluded.display_name,
+            role = excluded.role,
+            branch_id = excluded.branch_id,
+            branch_name = excluded.branch_name,
+            active = excluded.active,
+            updated_at = now()
+        where (v_user_role = 'owner' or public.app_users.role <> 'owner');
+      end if;
+    end loop;
+  end if;
+
   return true;
 end;
 $$;
 
 grant execute on function public.kasirnusa_staff_save_state(text, jsonb) to anon, authenticated;
+
 

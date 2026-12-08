@@ -101,6 +101,40 @@ export async function fetchStoreStatusFromSupabase(): Promise<{
   };
 }
 
+export async function registerOwnerViaRpc(payload: {
+  storeName: string;
+  displayName: string;
+  username: string;
+  password: string;
+}): Promise<StaffLoginRpcResult> {
+  const client = getSupabaseClientSync();
+  if (!client) {
+    throw new Error('Supabase belum dikonfigurasi.');
+  }
+
+  const { data, error } = await client.rpc('kasirnusa_register_owner', {
+    p_store_name: payload.storeName.trim(),
+    p_display_name: payload.displayName.trim(),
+    p_username: payload.username.trim(),
+    p_password: payload.password,
+  });
+
+  if (error) {
+    if (error.message?.includes('kasirnusa_register_owner')) {
+      throw new Error(
+        'Fungsi pendaftaran pemilik via username belum aktif di Supabase. Jalankan ulang file supabase/schema.sql di Supabase SQL Editor.'
+      );
+    }
+    throw new Error(error.message || 'Gagal mendaftarkan akun pemilik.');
+  }
+
+  const res = data as StaffLoginRpcResult | null;
+  if (!res?.token || !res?.userId) {
+    throw new Error('Gagal membuat sesi akun pemilik.');
+  }
+  return res;
+}
+
 export async function staffLoginViaRpc(
   username: string,
   password: string
@@ -117,7 +151,7 @@ export async function staffLoginViaRpc(
   if (error) {
     if (error.message?.includes('kasirnusa_staff_login')) {
       throw new Error(
-        'Fungsi login staf belum aktif di Supabase. Jalankan ulang file supabase/schema.sql di Supabase SQL Editor.'
+        'Fungsi login belum aktif di Supabase. Jalankan ulang file supabase/schema.sql di Supabase SQL Editor.'
       );
     }
     throw new Error(error.message || 'Username atau kata sandi tidak valid.');

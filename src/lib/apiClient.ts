@@ -57,6 +57,7 @@ import {
   fetchStoreStatusFromSupabase,
   listFilesDirectFromSupabaseStorage,
   loadStoreStateClient,
+  registerOwnerViaRpc,
   saveStoreStateClient,
   setUserPasswordViaRpc,
   staffLoginViaRpc,
@@ -1072,27 +1073,84 @@ export async function setupOwnerAccount(payload: {
   password: string;
   restoreBackup?: Record<string, unknown>;
 }): Promise<{ token: string; data: BootstrapPayload }> {
-  if (isSupabaseClientConfigured()) {
-    throw new Error(
-      'Gunakan tab Daftar Pemilik (Email & Kata Sandi) untuk mendaftarkan akun pemilik di Supabase.'
-    );
-  }
-
-  const raw = await loadStoreStateClient(null);
-  const db = hydratePosDatabase(raw as Partial<PosDatabase> | null);
-  if (db.users.length > 0) {
-    throw new Error('Setup awal sudah selesai. Silakan login dengan akun terdaftar.');
-  }
+  setSessionTokenProvider(null);
 
   const username = cleanStr(payload.username, 40)
     .toLowerCase()
     .replace(/[^a-z0-9_.-]/g, '');
   const displayName = cleanStr(payload.displayName, 100);
   const storeName = cleanStr(payload.storeName, 100);
+  if (storeName.length < 2) throw new Error('Nama toko minimal 2 karakter.');
+  if (displayName.length < 2) throw new Error('Nama lengkap pemilik wajib diisi.');
   if (username.length < 3) throw new Error('Username minimal 3 karakter.');
-  if (displayName.length < 2) throw new Error('Nama lengkap wajib diisi.');
   if (!payload.password || payload.password.length < 6) {
     throw new Error('Kata sandi minimal 6 karakter.');
+  }
+
+  if (isSupabaseClientConfigured()) {
+    const registered = await registerOwnerViaRpc({
+      storeName,
+      displayName,
+      username,
+      password: payload.password,
+    });
+
+    activeAuthMode = 'staff_rpc';
+    activeStaffToken = registered.token;
+    activeUserId = registered.userId;
+    activeSupabaseAuthUid = null;
+    sessionToken = registered.token;
+
+    const raw = await loadStoreStateClient(registered.token);
+    const db = hydratePosDatabase(raw as Partial<PosDatabase> | null);
+
+    if (payload.restoreBackup && typeof payload.restoreBackup === 'object') {
+      const applied = applyBackupPayloadToDb(db, payload.restoreBackup);
+      if (!applied.ok) throw new Error(applied.error);
+    }
+
+    const now = new Date().toISOString();
+    const owner: StoredUser = {
+      id: registered.userId,
+      username: registered.username,
+      displayName: registered.displayName,
+      role: 'owner',
+      branchId: registered.branchId || undefined,
+      branchName: registered.branchName || 'Semua Cabang',
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const existingIdx = db.users.findIndex((u) => u.id === owner.id);
+    if (existingIdx >= 0) {
+      db.users[existingIdx] = owner;
+    } else {
+      db.users.push(owner);
+    }
+
+    db.store.name = storeName;
+    db.store.updatedAt = now;
+
+    if (payload.restoreBackup) {
+      recordAuditLog(
+        db,
+        owner,
+        'system',
+        'Restore Saat Pendaftaran Pemilik',
+        `Memulihkan backup (${db.products.length} barang, ${db.transactions.length} transaksi)`
+      );
+    }
+
+    await persistDb(db);
+    return { token: registered.token, data: buildBootstrapForUser(db, owner) };
+  }
+
+  // Fallback lokal ketika environment variable Supabase belum dipasang
+  const raw = await loadStoreStateClient(null);
+  const db = hydratePosDatabase(raw as Partial<PosDatabase> | null);
+  if (db.users.length > 0) {
+    throw new Error('Setup awal sudah selesai. Silakan login dengan akun terdaftar.');
   }
 
   if (payload.restoreBackup) {
@@ -1112,10 +1170,8 @@ export async function setupOwnerAccount(payload: {
     updatedAt: now,
   };
   db.users.push(owner);
-  if (storeName) {
-    db.store.name = storeName;
-    db.store.updatedAt = now;
-  }
+  db.store.name = storeName;
+  db.store.updatedAt = now;
 
   const localToken = `local_${randomHex(16)}`;
   activeAuthMode = 'local';
