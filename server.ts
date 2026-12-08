@@ -2,7 +2,26 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import express, { NextFunction, Request, Response } from 'express';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import { isSqlConfigured } from './src/db/index.ts';
+import {
+  DEFAULT_STORE_ID,
+  loadPersistedStoreState,
+  savePersistedStoreState,
+} from './src/db/users.ts';
+import {
+  downloadSupabaseStorageJson,
+  getSupabaseEnvConfig,
+  isSupabaseConfigured,
+  listSupabaseStorageFiles,
+  uploadFileToSupabaseStorage,
+  verifySupabaseAccessToken,
+} from './src/lib/supabaseServer.ts';
+import {
+  loadPosDatabaseFromSupabase,
+  savePosDatabaseToSupabase,
+} from './src/lib/supabaseRepo.ts';
 import type {
   AuditLogRecord,
   AuditModule,
@@ -55,10 +74,53 @@ import type {
   UnitRecord,
   UserRole,
 } from './src/types/pos';
-import { resolveProductType } from './src/types/pos';
+
+function isBookCategoryName(categoryName: string): boolean {
+  const c = (categoryName || '').toLowerCase();
+  if (!c) return false;
+  if (
+    c.includes('buku tulis') ||
+    c.includes('buku gambar') ||
+    c.includes('kertas') ||
+    c.includes('alat tulis') ||
+    c.includes('atk') ||
+    c.includes('kantor') ||
+    c.includes('seni')
+  ) {
+    return false;
+  }
+  return (
+    c.includes('buku') ||
+    c.includes('novel') ||
+    c.includes('fiksi') ||
+    c.includes('pelajaran') ||
+    c.includes('referensi') ||
+    c.includes('kamus') ||
+    c.includes('komik') ||
+    c.includes('majalah') ||
+    c.includes('kitab') ||
+    c.includes('lks')
+  );
+}
+
+function resolveProductType(
+  product: Pick<Product, 'productType' | 'category' | 'sku' | 'unit'>
+): ProductType {
+  if (product.productType === 'book' || product.productType === 'atk') {
+    return product.productType;
+  }
+  const sku = (product.sku || '').toUpperCase();
+  const unit = (product.unit || '').toLowerCase();
+  if (sku.startsWith('BKU') || unit === 'eksemplar' || isBookCategoryName(product.category)) {
+    return 'book';
+  }
+  return 'atk';
+}
 
 interface StoredUser extends AuthUser {
   passwordHash: string;
+  supabaseAuthId?: string;
+  email?: string;
 }
 
 interface PosDatabase {
@@ -84,20 +146,40 @@ interface PosDatabase {
 
 interface AuthedRequest extends Request {
   authUser?: StoredUser;
+  supabaseAccessToken?: string;
 }
 
 const PORT = Number(process.env.PORT) || 3000;
-const SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
+const BOOTSTRAP_OWNER_EMAIL = 'coolalif36@gmail.com';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+function resolveWritableDataDir(): string {
+  const preferred = path.resolve(process.cwd(), 'data');
+  try {
+    fs.mkdirSync(preferred, { recursive: true });
+    fs.accessSync(preferred, fs.constants.W_OK);
+    return preferred;
+  } catch {
+    const fallback = path.resolve('/tmp', 'kasirnusa-data');
+    try {
+      fs.mkdirSync(fallback, { recursive: true });
+    } catch {
+      // keep fallback path
+    }
+    return fallback;
+  }
+}
+
+const DATA_DIR = resolveWritableDataDir();
 const STORE_FILE = path.resolve(DATA_DIR, 'pos-store.json');
 
 if (!STORE_FILE.startsWith(DATA_DIR + path.sep)) {
   throw new Error('Invalid data storage path configuration.');
 }
+
+const SESSION_SECRET =
+  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
+    ? process.env.SESSION_SECRET.trim()
+    : crypto.randomBytes(32).toString('hex');
 
 const VALID_ROLES: UserRole[] = ['owner', 'manager', 'cashier', 'warehouse'];
 const VALID_TIERS: MemberTier[] = ['regular', 'silver', 'gold', 'platinum'];
@@ -320,128 +402,228 @@ function createEmptyDb(): PosDatabase {
   };
 }
 
-function loadDb(): PosDatabase {
+function hydratePosDatabase(parsed: Partial<PosDatabase>): PosDatabase {
+  const base = createEmptyDb();
+  const now = new Date().toISOString();
+
+  const mergedStore: StoreConfig = {
+    ...base.store,
+    ...(parsed.store || {}),
+    receipt: { ...base.store.receipt, ...(parsed.store?.receipt || {}) },
+    permissions: {
+      owner: base.store.permissions.owner,
+      manager: { ...base.store.permissions.manager, ...(parsed.store?.permissions?.manager || {}) },
+      cashier: { ...base.store.permissions.cashier, ...(parsed.store?.permissions?.cashier || {}) },
+      warehouse: { ...base.store.permissions.warehouse, ...(parsed.store?.permissions?.warehouse || {}) },
+    },
+  };
+
+  const branches: BranchRecord[] =
+    Array.isArray(parsed.branches) && parsed.branches.length > 0
+      ? parsed.branches
+      : createDefaultBranches(now, mergedStore.address, mergedStore.phone);
+
+  if (!branches.some((b) => b.isMain)) {
+    branches[0].isMain = true;
+  }
+  const mainBranch = branches.find((b) => b.isMain) || branches[0];
+
+  const products: Product[] = (Array.isArray(parsed.products) ? parsed.products : []).map((p) => {
+    const hasMap = p.branchStocks && Object.keys(p.branchStocks).length > 0;
+    const branchStocks: Record<string, number> = hasMap
+      ? { ...p.branchStocks }
+      : { [mainBranch.id]: Math.max(0, Math.round(Number(p.stock) || 0)) };
+    const totalStock = Object.values(branchStocks).reduce(
+      (sum, v) => sum + Math.max(0, Math.round(Number(v) || 0)),
+      0
+    );
+    return {
+      ...p,
+      branchStocks,
+      stock: totalStock,
+    };
+  });
+
+  const transactions: TransactionRecord[] = (
+    Array.isArray(parsed.transactions) ? parsed.transactions : []
+  ).map((t) =>
+    t.branchId
+      ? t
+      : {
+          ...t,
+          branchId: mainBranch.id,
+          branchName: mainBranch.name,
+          branchAddress: mainBranch.address || mergedStore.address,
+          branchPhone: mainBranch.phone || mergedStore.phone,
+        }
+  );
+
+  const purchases: DistributorPurchase[] = (
+    Array.isArray(parsed.purchases) ? parsed.purchases : []
+  ).map((po) =>
+    po.branchId ? po : { ...po, branchId: mainBranch.id, branchName: mainBranch.name }
+  );
+
+  const stockOpnames: StockOpnameRecord[] = (
+    Array.isArray(parsed.stockOpnames) ? parsed.stockOpnames : []
+  ).map((op) =>
+    op.branchId ? op : { ...op, branchId: mainBranch.id, branchName: mainBranch.name }
+  );
+
+  const stockLogs: StockLogRecord[] = (
+    Array.isArray(parsed.stockLogs) ? parsed.stockLogs : []
+  ).map((log) =>
+    log.branchId ? log : { ...log, branchId: mainBranch.id, branchName: mainBranch.name }
+  );
+
+  return {
+    store: mergedStore,
+    branches,
+    users: Array.isArray(parsed.users) ? parsed.users : [],
+    categories:
+      Array.isArray(parsed.categories) && parsed.categories.length > 0
+        ? parsed.categories
+        : base.categories,
+    units:
+      Array.isArray(parsed.units) && parsed.units.length > 0
+        ? parsed.units
+        : base.units,
+    products,
+    members: Array.isArray(parsed.members) ? parsed.members : [],
+    distributors: Array.isArray(parsed.distributors) ? parsed.distributors : [],
+    purchases,
+    stockOpnames,
+    transactions,
+    stockLogs,
+    shifts: Array.isArray(parsed.shifts) ? parsed.shifts : [],
+    cashMovements: Array.isArray(parsed.cashMovements) ? parsed.cashMovements : [],
+    salesReturns: Array.isArray(parsed.salesReturns) ? parsed.salesReturns : [],
+    distributorReturns: Array.isArray(parsed.distributorReturns) ? parsed.distributorReturns : [],
+    bundles: Array.isArray(parsed.bundles) ? parsed.bundles : [],
+    auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+  };
+}
+
+function loadDbFromDisk(): PosDatabase {
   try {
     if (!fs.existsSync(STORE_FILE)) {
       return createEmptyDb();
     }
     const raw = fs.readFileSync(STORE_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<PosDatabase>;
-    const base = createEmptyDb();
-    const now = new Date().toISOString();
-
-    const mergedStore: StoreConfig = {
-      ...base.store,
-      ...(parsed.store || {}),
-      receipt: { ...base.store.receipt, ...(parsed.store?.receipt || {}) },
-      permissions: {
-        owner: base.store.permissions.owner,
-        manager: { ...base.store.permissions.manager, ...(parsed.store?.permissions?.manager || {}) },
-        cashier: { ...base.store.permissions.cashier, ...(parsed.store?.permissions?.cashier || {}) },
-        warehouse: { ...base.store.permissions.warehouse, ...(parsed.store?.permissions?.warehouse || {}) },
-      },
-    };
-
-    const branches: BranchRecord[] =
-      Array.isArray(parsed.branches) && parsed.branches.length > 0
-        ? parsed.branches
-        : createDefaultBranches(now, mergedStore.address, mergedStore.phone);
-
-    if (!branches.some((b) => b.isMain)) {
-      branches[0].isMain = true;
-    }
-    const mainBranch = branches.find((b) => b.isMain) || branches[0];
-
-    const products: Product[] = (Array.isArray(parsed.products) ? parsed.products : []).map((p) => {
-      const hasMap = p.branchStocks && Object.keys(p.branchStocks).length > 0;
-      const branchStocks: Record<string, number> = hasMap
-        ? { ...p.branchStocks }
-        : { [mainBranch.id]: Math.max(0, Math.round(Number(p.stock) || 0)) };
-      const totalStock = Object.values(branchStocks).reduce(
-        (sum, v) => sum + Math.max(0, Math.round(Number(v) || 0)),
-        0
-      );
-      return {
-        ...p,
-        branchStocks,
-        stock: totalStock,
-      };
-    });
-
-    const transactions: TransactionRecord[] = (
-      Array.isArray(parsed.transactions) ? parsed.transactions : []
-    ).map((t) =>
-      t.branchId
-        ? t
-        : {
-            ...t,
-            branchId: mainBranch.id,
-            branchName: mainBranch.name,
-            branchAddress: mainBranch.address || mergedStore.address,
-            branchPhone: mainBranch.phone || mergedStore.phone,
-          }
-    );
-
-    const purchases: DistributorPurchase[] = (
-      Array.isArray(parsed.purchases) ? parsed.purchases : []
-    ).map((po) =>
-      po.branchId ? po : { ...po, branchId: mainBranch.id, branchName: mainBranch.name }
-    );
-
-    const stockOpnames: StockOpnameRecord[] = (
-      Array.isArray(parsed.stockOpnames) ? parsed.stockOpnames : []
-    ).map((op) =>
-      op.branchId ? op : { ...op, branchId: mainBranch.id, branchName: mainBranch.name }
-    );
-
-    const stockLogs: StockLogRecord[] = (
-      Array.isArray(parsed.stockLogs) ? parsed.stockLogs : []
-    ).map((log) =>
-      log.branchId ? log : { ...log, branchId: mainBranch.id, branchName: mainBranch.name }
-    );
-
-    return {
-      store: mergedStore,
-      branches,
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      categories:
-        Array.isArray(parsed.categories) && parsed.categories.length > 0
-          ? parsed.categories
-          : base.categories,
-      units:
-        Array.isArray(parsed.units) && parsed.units.length > 0
-          ? parsed.units
-          : base.units,
-      products,
-      members: Array.isArray(parsed.members) ? parsed.members : [],
-      distributors: Array.isArray(parsed.distributors) ? parsed.distributors : [],
-      purchases,
-      stockOpnames,
-      transactions,
-      stockLogs,
-      shifts: Array.isArray(parsed.shifts) ? parsed.shifts : [],
-      cashMovements: Array.isArray(parsed.cashMovements) ? parsed.cashMovements : [],
-      salesReturns: Array.isArray(parsed.salesReturns) ? parsed.salesReturns : [],
-      distributorReturns: Array.isArray(parsed.distributorReturns) ? parsed.distributorReturns : [],
-      bundles: Array.isArray(parsed.bundles) ? parsed.bundles : [],
-      auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
-    };
+    return hydratePosDatabase(parsed);
   } catch (err) {
-    console.error('Failed to read POS datastore, initializing clean store:', err);
+    console.error('Failed to read local POS fallback datastore:', err);
     return createEmptyDb();
   }
 }
 
-let db: PosDatabase = loadDb();
+function saveDbToDiskFallback(): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmpFile = path.resolve(DATA_DIR, `pos-store.${crypto.randomBytes(6).toString('hex')}.tmp`);
+    if (!tmpFile.startsWith(DATA_DIR + path.sep)) return;
+    fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf-8');
+    fs.renameSync(tmpFile, STORE_FILE);
+  } catch (err) {
+    console.error('Local fallback datastore write skipped:', err);
+  }
+}
+
+function isRemoteDbConfigured(): boolean {
+  return isSupabaseConfigured() || isSqlConfigured();
+}
+
+let db: PosDatabase = isRemoteDbConfigured() ? createEmptyDb() : loadDbFromDisk();
+let dbLoadedFromRemote = false;
+let dbLoadedWithSupabaseAuth = false;
+let dbLastLoadedAt = 0;
+let dbDirty = false;
+let inFlightRemoteLoad: Promise<void> | null = null;
+let persistQueue: Promise<void> = Promise.resolve();
+
+async function ensureDbLoaded(forceRefresh = false, userAccessToken?: string): Promise<void> {
+  if (!isRemoteDbConfigured()) return;
+  const needsAuthUpgrade =
+    isSupabaseConfigured() && Boolean(userAccessToken) && !dbLoadedWithSupabaseAuth;
+  const isStale = Date.now() - dbLastLoadedAt > 10_000;
+  if (dbLoadedFromRemote && !forceRefresh && !needsAuthUpgrade && (!isStale || dbDirty)) {
+    return;
+  }
+  if (!inFlightRemoteLoad) {
+    inFlightRemoteLoad = (async () => {
+      try {
+        let persisted: Record<string, unknown> | null = null;
+        if (isSupabaseConfigured()) {
+          persisted = await loadPosDatabaseFromSupabase(userAccessToken);
+          if (userAccessToken) {
+            dbLoadedWithSupabaseAuth = true;
+          }
+        } else if (isSqlConfigured()) {
+          persisted = await loadPersistedStoreState(DEFAULT_STORE_ID);
+        }
+
+        if (persisted) {
+          db = hydratePosDatabase(persisted as Partial<PosDatabase>);
+        } else if (!dbLoadedFromRemote && !isSupabaseConfigured()) {
+          // One-time migration if local fallback file already had store data
+          const diskData = loadDbFromDisk();
+          if (diskData.users.length > 0 || diskData.products.length > 0) {
+            db = diskData;
+            dbDirty = true;
+          }
+        }
+        dbLoadedFromRemote = true;
+        dbLastLoadedAt = Date.now();
+      } finally {
+        inFlightRemoteLoad = null;
+      }
+    })();
+  }
+  await inFlightRemoteLoad;
+}
 
 function saveDb(): void {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmpFile = path.resolve(DATA_DIR, `pos-store.${crypto.randomBytes(6).toString('hex')}.tmp`);
-  if (!tmpFile.startsWith(DATA_DIR + path.sep)) {
-    throw new Error('Invalid temp file path.');
+  dbDirty = true;
+  if (!isRemoteDbConfigured()) {
+    saveDbToDiskFallback();
   }
-  fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf-8');
-  fs.renameSync(tmpFile, STORE_FILE);
+}
+
+async function flushDbToStorage(userAccessToken?: string): Promise<void> {
+  if (!isRemoteDbConfigured() || !dbDirty) return;
+
+  const ownerWithAuth = db.users.find((u) => u.supabaseAuthId);
+  const snapshot = JSON.parse(JSON.stringify(db)) as Record<string, unknown>;
+  const meta = {
+    name: db.store.name,
+    address: db.store.address,
+    phone: db.store.phone,
+    taxRate: db.store.taxRate,
+  };
+
+  const task = persistQueue.then(async () => {
+    if (isSupabaseConfigured()) {
+      await savePosDatabaseToSupabase(
+        snapshot,
+        ownerWithAuth?.supabaseAuthId || null,
+        userAccessToken
+      );
+    } else if (isSqlConfigured()) {
+      await savePersistedStoreState(
+        snapshot,
+        meta,
+        ownerWithAuth?.supabaseAuthId || null,
+        DEFAULT_STORE_ID
+      );
+    }
+    dbDirty = false;
+    dbLastLoadedAt = Date.now();
+  });
+
+  // Keep queue healthy even if one write fails
+  persistQueue = task.catch(() => {});
+  await task;
 }
 
 // =========================================================================
@@ -924,30 +1106,117 @@ function buildBootstrapForUser(user: StoredUser) {
   };
 }
 
+async function resolveUserFromSupabaseToken(
+  accessToken: string,
+  fallbackDisplayName?: string
+): Promise<StoredUser | null> {
+  try {
+    const sbUser = await verifySupabaseAccessToken(accessToken);
+    if (!sbUser?.id) return null;
+
+    const email = (sbUser.email || '').trim().toLowerCase();
+    const metaName =
+      typeof sbUser.user_metadata?.display_name === 'string'
+        ? sbUser.user_metadata.display_name
+        : typeof sbUser.user_metadata?.full_name === 'string'
+          ? sbUser.user_metadata.full_name
+          : '';
+    const displayName = (fallbackDisplayName || metaName || email.split('@')[0] || 'Pemilik Toko')
+      .trim()
+      .slice(0, 100);
+
+    let user = db.users.find(
+      (u) =>
+        u.supabaseAuthId === sbUser.id ||
+        (email && u.email && u.email.toLowerCase() === email)
+    );
+
+    if (!user) {
+      const canAutoProvisionOwner =
+        db.users.length === 0 || (email && email === BOOTSTRAP_OWNER_EMAIL.toLowerCase());
+      if (!canAutoProvisionOwner) {
+        return null;
+      }
+
+      const now = new Date().toISOString();
+      const baseUsername =
+        (email.split('@')[0] || 'owner')
+          .toLowerCase()
+          .replace(/[^a-z0-9_.-]/g, '')
+          .slice(0, 32) || 'owner';
+      let uniqueUsername = baseUsername;
+      let suffix = 1;
+      while (db.users.some((u) => u.username.toLowerCase() === uniqueUsername)) {
+        uniqueUsername = `${baseUsername}${suffix++}`;
+      }
+
+      user = {
+        id: genId('usr'),
+        username: uniqueUsername,
+        displayName,
+        role: 'owner',
+        active: true,
+        passwordHash: '',
+        supabaseAuthId: sbUser.id,
+        email: email || undefined,
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.users.push(user);
+      saveDb();
+    } else if (!user.supabaseAuthId) {
+      user.supabaseAuthId = sbUser.id;
+      if (email && !user.email) user.email = email;
+      user.updatedAt = new Date().toISOString();
+      saveDb();
+    }
+
+    if (!user.active) return null;
+    return user;
+  } catch (err) {
+    console.error('Supabase token verification failed:', err);
+    return null;
+  }
+}
+
 // =========================================================================
 // Auth & Permission Middleware
 // =========================================================================
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Sesi login tidak ditemukan. Silakan masuk kembali.' });
     return;
   }
   const token = authHeader.slice(7).trim();
-  const decoded = verifySessionToken(token);
-  if (!decoded) {
-    res.status(401).json({ error: 'Sesi login telah berakhir atau tidak valid.' });
+
+  // 1. Check fast server-signed HMAC token (for staff username/password login)
+  const decodedHmac = verifySessionToken(token);
+  if (decodedHmac) {
+    const user = db.users.find((u) => u.id === decodedHmac.sub);
+    if (!user || !user.active) {
+      res.status(403).json({ error: 'Akun Anda tidak aktif atau tidak ditemukan.' });
+      return;
+    }
+    req.authUser = user;
+    next();
     return;
   }
 
-  const user = db.users.find((u) => u.id === decoded.sub);
-  if (!user || !user.active) {
-    res.status(403).json({ error: 'Akun Anda tidak aktif atau tidak ditemukan.' });
-    return;
+  // 2. Verify Supabase Auth JWT (for cloud owner/staff accounts)
+  try {
+    const sbUser = await resolveUserFromSupabaseToken(token);
+    if (!sbUser) {
+      res.status(401).json({ error: 'Sesi login telah berakhir atau akun belum terdaftar di toko ini.' });
+      return;
+    }
+    req.authUser = sbUser;
+    req.supabaseAccessToken = token;
+    next();
+  } catch (err) {
+    console.error('Auth verification error:', err);
+    res.status(500).json({ error: 'Gagal memverifikasi sesi login.' });
   }
-
-  req.authUser = user;
-  next();
 }
 
 function requirePermission(perm: PermissionKey) {
@@ -965,14 +1234,219 @@ function requirePermission(perm: PermissionKey) {
 // =========================================================================
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '15mb' }));
+
+// Health Check (Public, fast Cloud Run startup probe — never touches DB)
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
+
+// Public Supabase Client Config (only exposes SUPABASE_URL & public SUPABASE_ANON_KEY)
+app.get('/api/auth/config', (_req, res) => {
+  const cfg = getSupabaseEnvConfig();
+  res.json({
+    enabled: Boolean(cfg.url && cfg.anonKey),
+    url: cfg.url,
+    anonKey: cfg.anonKey,
+  });
+});
+
+// Lazy Supabase/DB hydration + atomic pre-response durability middleware for all /api/* routes
+app.use('/api', async (req: AuthedRequest, res, next) => {
+  if (req.path === '/health' || req.path === '/auth/config') {
+    next();
+    return;
+  }
+
+  // Extract caller's Supabase JWT (if present and not a local HMAC staff token) for RLS queries
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const rawToken = authHeader.slice(7).trim();
+    if (rawToken && !verifySessionToken(rawToken)) {
+      req.supabaseAccessToken = rawToken;
+    }
+  }
+
+  try {
+    await ensureDbLoaded(false, req.supabaseAccessToken);
+  } catch (err) {
+    console.error('Database load error on API request:', err);
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Gagal terhubung ke database toko.',
+    });
+    return;
+  }
+
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (dbDirty && isRemoteDbConfigured()) {
+        flushDbToStorage(req.supabaseAccessToken)
+          .then(() => {
+            origJson(body);
+          })
+          .catch((err) => {
+            console.error('Database persist error before response:', err);
+            if (!res.headersSent) {
+              res.status(500);
+              origJson({
+                error:
+                  err instanceof Error
+                    ? err.message
+                    : 'Gagal menyimpan perubahan ke database.',
+              });
+            }
+          });
+        return res;
+      }
+      return origJson(body);
+    }) as typeof res.json;
+  }
+
+  next();
+});
+
+function applyBackupPayloadToDb(raw: unknown): { ok: true } | { ok: false; error: string } {
+  const obj = raw as Record<string, unknown> | null | undefined;
+  const payload = (obj?.data && typeof obj.data === 'object' ? obj.data : obj) as Record<string, unknown> | null | undefined;
+  if (!payload || typeof payload !== 'object') {
+    return { ok: false, error: 'Format file backup JSON tidak valid.' };
+  }
+  if (
+    !payload.store ||
+    typeof payload.store !== 'object' ||
+    !Array.isArray(payload.products) ||
+    !Array.isArray(payload.transactions)
+  ) {
+    return {
+      ok: false,
+      error: 'File backup tidak lengkap (wajib memuat data toko, produk, dan transaksi).',
+    };
+  }
+
+  const base = createEmptyDb();
+  const payloadStore = payload.store as Partial<StoreConfig>;
+  const nextBranches: BranchRecord[] =
+    Array.isArray(payload.branches) && payload.branches.length > 0
+      ? (payload.branches as BranchRecord[])
+      : db.branches.length > 0
+        ? db.branches
+        : base.branches;
+
+  const mergedStore: StoreConfig = {
+    ...base.store,
+    ...payloadStore,
+    receipt: { ...base.store.receipt, ...(payloadStore.receipt || {}) },
+    permissions: {
+      owner: base.store.permissions.owner,
+      manager: { ...base.store.permissions.manager, ...(payloadStore.permissions?.manager || {}) },
+      cashier: { ...base.store.permissions.cashier, ...(payloadStore.permissions?.cashier || {}) },
+      warehouse: { ...base.store.permissions.warehouse, ...(payloadStore.permissions?.warehouse || {}) },
+    },
+    updatedAt: new Date().toISOString(),
+  };
+
+  // Preserve current user accounts & password hashes so login sessions remain intact and secure
+  db.store = mergedStore;
+  db.branches = nextBranches;
+  db.categories =
+    Array.isArray(payload.categories) && payload.categories.length > 0
+      ? (payload.categories as CategoryRecord[])
+      : base.categories;
+  db.units =
+    Array.isArray(payload.units) && payload.units.length > 0
+      ? (payload.units as UnitRecord[])
+      : base.units;
+  db.products = payload.products as Product[];
+  db.members = Array.isArray(payload.members) ? (payload.members as Member[]) : [];
+  db.distributors = Array.isArray(payload.distributors) ? (payload.distributors as Distributor[]) : [];
+  db.purchases = Array.isArray(payload.purchases) ? (payload.purchases as DistributorPurchase[]) : [];
+  db.stockOpnames = Array.isArray(payload.stockOpnames) ? (payload.stockOpnames as StockOpnameRecord[]) : [];
+  db.transactions = payload.transactions as TransactionRecord[];
+  db.stockLogs = Array.isArray(payload.stockLogs) ? (payload.stockLogs as StockLogRecord[]) : [];
+  db.shifts = Array.isArray(payload.shifts) ? (payload.shifts as CashierShiftRecord[]) : [];
+  db.cashMovements = Array.isArray(payload.cashMovements) ? (payload.cashMovements as CashMovementRecord[]) : [];
+  db.salesReturns = Array.isArray(payload.salesReturns) ? (payload.salesReturns as SalesReturnRecord[]) : [];
+  db.distributorReturns = Array.isArray(payload.distributorReturns)
+    ? (payload.distributorReturns as DistributorReturnRecord[])
+    : [];
+  db.bundles = Array.isArray(payload.bundles) ? (payload.bundles as BundlePromoRecord[]) : [];
+  db.auditLogs = Array.isArray(payload.auditLogs) ? (payload.auditLogs as AuditLogRecord[]) : [];
+
+  return { ok: true };
+}
 
 // Auth Status (Public)
 app.get('/api/auth/status', (_req, res) => {
   res.json({
     needsSetup: db.users.length === 0,
     storeName: db.store.name,
+    supabaseEnabled: isSupabaseConfigured(),
   });
+});
+
+// Supabase Auth Session Exchange Endpoint (Links Supabase Auth Account to SQL tables)
+app.post('/api/auth/supabase/session', async (req: AuthedRequest, res) => {
+  const authHeader = req.headers.authorization || '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const bodyToken = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
+  const accessToken = bearerToken || bodyToken;
+
+  if (!accessToken) {
+    res.status(401).json({ error: 'Token sesi Supabase tidak ditemukan.' });
+    return;
+  }
+
+  req.supabaseAccessToken = accessToken;
+
+  try {
+    // Re-hydrate using caller's Supabase JWT so RLS-protected store data is always loaded first
+    if (isSupabaseConfigured()) {
+      await ensureDbLoaded(true, accessToken);
+    }
+
+    const wasEmpty = db.users.length === 0;
+    const displayName = cleanStr(req.body?.displayName, 100);
+    const user = await resolveUserFromSupabaseToken(accessToken, displayName || undefined);
+    if (!user) {
+      res.status(403).json({
+        error: 'Akun email ini belum terdaftar sebagai pengelola toko. Hubungi Pemilik Toko.',
+      });
+      return;
+    }
+
+    const restoreBackup = req.body?.restoreBackup;
+    const storeName = cleanStr(req.body?.storeName, 100);
+    if (wasEmpty && restoreBackup && typeof restoreBackup === 'object') {
+      const applied = applyBackupPayloadToDb(restoreBackup);
+      if (!applied.ok) {
+        res.status(400).json({ error: applied.error });
+        return;
+      }
+      recordAuditLog(
+        user,
+        'system',
+        'Restore Saat Login Pertama',
+        `Memulihkan backup (${db.products.length} barang, ${db.transactions.length} transaksi)`
+      );
+      saveDb();
+    }
+    if (wasEmpty && storeName) {
+      db.store.name = storeName;
+      db.store.updatedAt = new Date().toISOString();
+      saveDb();
+    }
+
+    res.json({
+      token: accessToken,
+      data: buildBootstrapForUser(user),
+    });
+  } catch (err) {
+    console.error('Supabase sign-in route failed:', err);
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Gagal masuk dengan akun Supabase.',
+    });
+  }
 });
 
 // One-time Initial Owner Setup (locks permanently after first owner is registered)
@@ -986,6 +1460,7 @@ app.post('/api/auth/setup', (req, res) => {
   const displayName = cleanStr(req.body?.displayName, 100);
   const storeName = cleanStr(req.body?.storeName, 100);
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const restoreBackup = req.body?.restoreBackup;
 
   if (username.length < 3) {
     res.status(400).json({ error: 'Username minimal 3 karakter (huruf, angka, titik, atau underscore).' });
@@ -998,6 +1473,14 @@ app.post('/api/auth/setup', (req, res) => {
   if (password.length < 6 || password.length > 128) {
     res.status(400).json({ error: 'Kata sandi minimal 6 karakter.' });
     return;
+  }
+
+  if (restoreBackup !== undefined && restoreBackup !== null) {
+    const applied = applyBackupPayloadToDb(restoreBackup);
+    if (!applied.ok) {
+      res.status(400).json({ error: applied.error });
+      return;
+    }
   }
 
   const now = new Date().toISOString();
@@ -1017,6 +1500,14 @@ app.post('/api/auth/setup', (req, res) => {
     db.store.updatedAt = now;
   }
   db.users.push(owner);
+  if (restoreBackup) {
+    recordAuditLog(
+      owner,
+      'system',
+      'Restore Saat Setup Awal',
+      `Membuat akun pemilik dan memulihkan backup (${db.products.length} barang, ${db.transactions.length} transaksi, ${db.members.length} member)`
+    );
+  }
   saveDb();
 
   const token = signSessionToken(owner.id);
@@ -4457,67 +4948,11 @@ app.post('/api/system/restore', requireAuth, requirePermission('audit_backup'), 
     return;
   }
 
-  const raw = req.body;
-  const payload = raw?.data && typeof raw.data === 'object' ? raw.data : raw;
-  if (!payload || typeof payload !== 'object') {
-    res.status(400).json({ error: 'Format file backup JSON tidak valid.' });
+  const applied = applyBackupPayloadToDb(req.body);
+  if (!applied.ok) {
+    res.status(400).json({ error: applied.error });
     return;
   }
-  if (
-    !payload.store ||
-    typeof payload.store !== 'object' ||
-    !Array.isArray(payload.products) ||
-    !Array.isArray(payload.transactions)
-  ) {
-    res.status(400).json({
-      error: 'File backup tidak lengkap (wajib memuat data toko, produk, dan transaksi).',
-    });
-    return;
-  }
-
-  const base = createEmptyDb();
-  const nextBranches: BranchRecord[] =
-    Array.isArray(payload.branches) && payload.branches.length > 0
-      ? payload.branches
-      : db.branches.length > 0
-        ? db.branches
-        : base.branches;
-
-  const mergedStore: StoreConfig = {
-    ...base.store,
-    ...payload.store,
-    receipt: { ...base.store.receipt, ...(payload.store.receipt || {}) },
-    permissions: {
-      owner: base.store.permissions.owner,
-      manager: { ...base.store.permissions.manager, ...(payload.store.permissions?.manager || {}) },
-      cashier: { ...base.store.permissions.cashier, ...(payload.store.permissions?.cashier || {}) },
-      warehouse: { ...base.store.permissions.warehouse, ...(payload.store.permissions?.warehouse || {}) },
-    },
-    updatedAt: new Date().toISOString(),
-  };
-
-  // Preserve current user accounts & password hashes so login sessions remain intact and secure
-  db.store = mergedStore;
-  db.branches = nextBranches;
-  db.categories =
-    Array.isArray(payload.categories) && payload.categories.length > 0
-      ? payload.categories
-      : base.categories;
-  db.units =
-    Array.isArray(payload.units) && payload.units.length > 0 ? payload.units : base.units;
-  db.products = payload.products;
-  db.members = Array.isArray(payload.members) ? payload.members : [];
-  db.distributors = Array.isArray(payload.distributors) ? payload.distributors : [];
-  db.purchases = Array.isArray(payload.purchases) ? payload.purchases : [];
-  db.stockOpnames = Array.isArray(payload.stockOpnames) ? payload.stockOpnames : [];
-  db.transactions = payload.transactions;
-  db.stockLogs = Array.isArray(payload.stockLogs) ? payload.stockLogs : [];
-  db.shifts = Array.isArray(payload.shifts) ? payload.shifts : [];
-  db.cashMovements = Array.isArray(payload.cashMovements) ? payload.cashMovements : [];
-  db.salesReturns = Array.isArray(payload.salesReturns) ? payload.salesReturns : [];
-  db.distributorReturns = Array.isArray(payload.distributorReturns) ? payload.distributorReturns : [];
-  db.bundles = Array.isArray(payload.bundles) ? payload.bundles : [];
-  db.auditLogs = Array.isArray(payload.auditLogs) ? payload.auditLogs : [];
 
   recordAuditLog(
     req.authUser!,
@@ -4539,16 +4974,125 @@ app.post('/api/system/restore', requireAuth, requirePermission('audit_backup'), 
 });
 
 // =========================================================================
+// Supabase Storage File Upload, Listing & Cloud Backup Restore
+// =========================================================================
+app.post('/api/storage/upload', requireAuth, async (req: AuthedRequest, res) => {
+  if (!isSupabaseConfigured()) {
+    res.status(503).json({ error: 'Supabase Storage belum aktif di konfigurasi server.' });
+    return;
+  }
+  const b = (req.body || {}) as Record<string, unknown>;
+  const folder = cleanStr(b.folder, 30) || 'attachments';
+  const fileName = cleanStr(b.fileName, 120);
+  const contentBase64 = typeof b.contentBase64 === 'string' ? b.contentBase64.trim() : '';
+  const contentType = cleanStr(b.contentType, 120) || 'application/octet-stream';
+
+  if (!fileName || !contentBase64) {
+    res.status(400).json({ error: 'Nama file dan isi file wajib disertakan.' });
+    return;
+  }
+
+  try {
+    const uploaded = await uploadFileToSupabaseStorage({
+      folder,
+      fileName,
+      contentBase64,
+      contentType,
+      userAccessToken: req.supabaseAccessToken,
+    });
+    recordAuditLog(
+      req.authUser!,
+      'system',
+      'Unggah File Cloud Storage',
+      `Mengunggah ${uploaded.name} (${(uploaded.size / 1024).toFixed(1)} KB) ke folder ${uploaded.folder}`
+    );
+    saveDb();
+    res.status(201).json({ file: uploaded });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Gagal mengunggah file ke Supabase Storage.',
+    });
+  }
+});
+
+app.get('/api/storage/files', requireAuth, requirePermission('audit_backup'), async (req: AuthedRequest, res) => {
+  const folder = cleanStr(req.query.folder, 30) || 'backups';
+  if (!isSupabaseConfigured()) {
+    res.json({ enabled: false, files: [] });
+    return;
+  }
+  try {
+    const files = await listSupabaseStorageFiles({
+      folder,
+      userAccessToken: req.supabaseAccessToken,
+    });
+    res.json({ enabled: true, files });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Gagal memuat daftar file Supabase Storage.',
+    });
+  }
+});
+
+app.post('/api/storage/restore', requireAuth, requirePermission('audit_backup'), async (req: AuthedRequest, res) => {
+  if (req.authUser!.role !== 'owner' && !hasPermission(req.authUser!, 'users_manage')) {
+    res.status(403).json({
+      error: 'Pemulihan (Restore) database hanya diizinkan untuk Pemilik (Owner) atau pengelola sistem.',
+    });
+    return;
+  }
+  const objectPath = cleanStr(req.body?.path, 300);
+  if (!objectPath) {
+    res.status(400).json({ error: 'Path file backup wajib diisi.' });
+    return;
+  }
+  try {
+    const backupJson = await downloadSupabaseStorageJson({
+      objectPath,
+      userAccessToken: req.supabaseAccessToken,
+    });
+    const applied = applyBackupPayloadToDb(backupJson);
+    if (!applied.ok) {
+      res.status(400).json({ error: applied.error });
+      return;
+    }
+    recordAuditLog(
+      req.authUser!,
+      'system',
+      'Restore dari Cloud Storage',
+      `Memulihkan backup ${objectPath} (${db.products.length} barang, ${db.transactions.length} transaksi)`
+    );
+    saveDb();
+    res.json({
+      ok: true,
+      restoredCounts: {
+        products: db.products.length,
+        transactions: db.transactions.length,
+        members: db.members.length,
+        branches: db.branches.length,
+      },
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Gagal memulihkan backup dari Supabase Storage.',
+    });
+  }
+});
+
+// =========================================================================
 // Authenticated Print Bridge (1-Click Unsandboxed Web Print from Iframes)
 // =========================================================================
 const printFormParser = express.urlencoded({ extended: false, limit: '20mb' });
 
-function verifyPrintSessionToken(rawToken: unknown): StoredUser | null {
+async function verifyPrintSessionToken(rawToken: unknown): Promise<StoredUser | null> {
   if (typeof rawToken !== 'string' || !rawToken.trim()) return null;
-  const verified = verifySessionToken(rawToken.trim());
-  if (!verified) return null;
-  const user = db.users.find((u) => u.id === verified.sub && u.active);
-  return user || null;
+  const trimmed = rawToken.trim();
+  const verified = verifySessionToken(trimmed);
+  if (verified) {
+    const user = db.users.find((u) => u.id === verified.sub && u.active);
+    return user || null;
+  }
+  return resolveUserFromSupabaseToken(trimmed);
 }
 
 function escapePrintTitleHtml(text: string): string {
@@ -4568,9 +5112,9 @@ function sanitizePrintBodyHtml(raw: string): string {
     .replace(/javascript\s*:/gi, '');
 }
 
-app.post('/api/print/render', printFormParser, (req, res) => {
+app.post('/api/print/render', printFormParser, async (req, res) => {
   const b = (req.body || {}) as Record<string, unknown>;
-  const user = verifyPrintSessionToken(b.token);
+  const user = await verifyPrintSessionToken(b.token);
   if (!user) {
     res
       .status(401)
@@ -4736,9 +5280,9 @@ app.post('/api/print/render', printFormParser, (req, res) => {
   res.send(html);
 });
 
-app.post('/api/print/pdf', printFormParser, (req, res) => {
+app.post('/api/print/pdf', printFormParser, async (req, res) => {
   const b = (req.body || {}) as Record<string, unknown>;
-  const user = verifyPrintSessionToken(b.token);
+  const user = await verifyPrintSessionToken(b.token);
   if (!user) {
     res
       .status(401)
@@ -4782,9 +5326,14 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const indexHtml = path.resolve(distDir, 'index.html');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
+      if (fs.existsSync(indexHtml)) {
+        res.sendFile(indexHtml);
+      } else {
+        res.status(200).send('KasirNusa server is running.');
+      }
     });
   }
 
@@ -4793,4 +5342,7 @@ async function startServer() {
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Fatal KasirNusa server startup error:', err);
+  process.exit(1);
+});

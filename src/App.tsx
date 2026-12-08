@@ -40,9 +40,12 @@ import {
 } from './types/pos';
 import {
   fetchWorkspaceState,
+  loginWithSupabaseToken,
   seedDemoStore,
   setSessionToken,
+  setSessionTokenProvider,
 } from './lib/apiClient';
+import { getSupabaseClient } from './lib/supabase';
 import {
   BluetoothPrinterState,
   subscribeBluetoothPrinter,
@@ -115,6 +118,7 @@ export default function App() {
   const [masterOpen, setMasterOpen] = useState(true);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [authRestoring, setAuthRestoring] = useState(true);
   const [btState, setBtState] = useState<BluetoothPrinterState>({
     connected: false,
     deviceName: '',
@@ -122,6 +126,59 @@ export default function App() {
   });
 
   useEffect(() => subscribeBluetoothPrinter(setBtState), []);
+
+  useEffect(() => {
+    let active = true;
+    let subscription: { unsubscribe: () => void } | null = null;
+
+    (async () => {
+      try {
+        const supabase = await getSupabaseClient();
+        if (!active) return;
+        if (!supabase) {
+          setAuthRestoring(false);
+          return;
+        }
+
+        const { data: sessionData } = await supabase.auth.getSession();
+        const initialToken = sessionData.session?.access_token;
+        if (initialToken && active) {
+          setSessionTokenProvider(async () => {
+            const { data } = await supabase.auth.getSession();
+            return data.session?.access_token ?? null;
+          });
+          try {
+            const res = await loginWithSupabaseToken(initialToken);
+            if (active) {
+              setWorkspace(res.data);
+            }
+          } catch {
+            // Let LoginScreen handle manual login if auto-restore fails
+          }
+        }
+
+        const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
+          if (!active) return;
+          if (event === 'SIGNED_OUT') {
+            setSessionTokenProvider(null);
+            setSessionToken(null);
+          } else if (session?.access_token) {
+            setSessionToken(session.access_token);
+          }
+        });
+        subscription = listener.subscription;
+      } catch {
+        // Fallback silently to LoginScreen
+      } finally {
+        if (active) setAuthRestoring(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+      subscription?.unsubscribe();
+    };
+  }, []);
 
   const hasPerm = useCallback(
     (key: PermissionKey): boolean => {
@@ -320,11 +377,26 @@ export default function App() {
   }, []);
 
   const handleLogout = () => {
+    getSupabaseClient()
+      .then((sb) => sb?.auth.signOut())
+      .catch(() => {});
+    setSessionTokenProvider(null);
     setSessionToken(null);
     setWorkspace(null);
     setSelectedBranchId('');
     setMobileNavOpen(false);
   };
+
+  if (authRestoring && !workspace) {
+    return (
+      <div className="min-h-screen bg-[#F5F6F8] dark:bg-[#0B0E14] flex items-center justify-center p-6">
+        <div className="flex flex-col items-center gap-3 text-zinc-600 dark:text-zinc-300">
+          <BookOpen className="w-8 h-8 text-brand-700 dark:text-brand-500 animate-pulse" />
+          <p className="text-sm font-medium">Memuat ruang kerja KasirNusa...</p>
+        </div>
+      </div>
+    );
+  }
 
   if (!workspace) {
     return (

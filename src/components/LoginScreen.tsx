@@ -1,20 +1,37 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowRight, BookOpen, Eye, EyeOff, Lock, Moon, Sun, User } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  BookOpen,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Lock,
+  Mail,
+  Moon,
+  Sun,
+  Upload,
+  User,
+  X,
+} from 'lucide-react';
 import { BootstrapPayload } from '../types/pos';
 import {
   fetchAuthStatus,
   loginWithCredentials,
+  loginWithSupabaseToken,
+  setSessionTokenProvider,
   setupOwnerAccount,
 } from '../lib/apiClient';
+import { getSupabaseClient } from '../lib/supabase';
 import { ThemeMode } from '../lib/theme';
-
-const HERO_IMAGE_PATH = '/src/assets/images/toko_buku_atk_counter_1796522486247.jpg';
+import heroCounterImage from '../assets/images/toko_buku_atk_counter_1796522486247.jpg';
 
 interface LoginScreenProps {
   mode: ThemeMode;
   onToggleMode: () => void;
   onAuthenticated: (payload: BootstrapPayload) => void;
 }
+
+type AuthTab = 'cloud_login' | 'cloud_register' | 'staff_login';
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
   mode,
@@ -23,9 +40,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 }) => {
   const [checking, setChecking] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [supabaseReady, setSupabaseReady] = useState(false);
+  const [authTab, setAuthTab] = useState<AuthTab>('staff_login');
   const [storeTitle, setStoreTitle] = useState('Toko Buku & ATK KasirNusa');
   const [imgFailed, setImgFailed] = useState(false);
 
+  const [email, setEmail] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -35,14 +55,29 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [backupFileInfo, setBackupFileInfo] = useState<{
+    fileName: string;
+    productsCount: number;
+    transactionsCount: number;
+    rawPayload: Record<string, unknown>;
+  } | null>(null);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     let active = true;
-    fetchAuthStatus()
-      .then((res) => {
+    Promise.all([fetchAuthStatus(), getSupabaseClient()])
+      .then(([status, sbClient]) => {
         if (!active) return;
-        setNeedsSetup(res.needsSetup);
-        if (res.storeName) setStoreTitle(res.storeName);
+        const sbEnabled = Boolean(status.supabaseEnabled && sbClient);
+        setNeedsSetup(status.needsSetup);
+        setSupabaseReady(sbEnabled);
+        if (status.storeName) setStoreTitle(status.storeName);
+        if (sbEnabled) {
+          setAuthTab(status.needsSetup ? 'cloud_register' : 'cloud_login');
+        } else {
+          setAuthTab('staff_login');
+        }
       })
       .catch(() => {
         if (active) setErrorMsg('Gagal menghubungi server aplikasi.');
@@ -55,10 +90,149 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     };
   }, []);
 
-  const handleLogin = async (e: React.FormEvent) => {
+  const switchTab = (next: AuthTab) => {
+    setAuthTab(next);
+    setErrorMsg(null);
+    setInfoMsg(null);
+  };
+
+  const handleSelectBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorMsg(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const dataObj = (parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed) as Record<
+        string,
+        unknown
+      >;
+      if (
+        !dataObj?.store ||
+        typeof dataObj.store !== 'object' ||
+        !Array.isArray(dataObj.products) ||
+        !Array.isArray(dataObj.transactions)
+      ) {
+        throw new Error('File backup tidak lengkap (wajib memuat data toko, produk, dan transaksi).');
+      }
+      const backupStoreName =
+        typeof (dataObj.store as { name?: unknown }).name === 'string'
+          ? (dataObj.store as { name: string }).name.trim()
+          : '';
+      if (backupStoreName) {
+        setStoreName(backupStoreName);
+      }
+      setBackupFileInfo({
+        fileName: file.name,
+        productsCount: dataObj.products.length,
+        transactionsCount: dataObj.transactions.length,
+        rawPayload: parsed,
+      });
+    } catch (err) {
+      setBackupFileInfo(null);
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal membaca file backup JSON.');
+    } finally {
+      if (backupInputRef.current) backupInputRef.current.value = '';
+    }
+  };
+
+  const handleSupabaseLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
     setErrorMsg(null);
+    setInfoMsg(null);
+    try {
+      const supabase = await getSupabaseClient();
+      if (!supabase) {
+        throw new Error('Autentikasi cloud belum dikonfigurasi.');
+      }
+
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+
+      if (error || !data.session?.access_token) {
+        throw new Error(error?.message || 'Email atau kata sandi tidak valid.');
+      }
+
+      setSessionTokenProvider(async () => {
+        const { data: refreshed } = await supabase.auth.getSession();
+        return refreshed.session?.access_token ?? null;
+      });
+
+      const res = await loginWithSupabaseToken(data.session.access_token, {
+        storeName: needsSetup ? storeName : undefined,
+        restoreBackup: needsSetup ? backupFileInfo?.rawPayload : undefined,
+      });
+      onAuthenticated(res.data);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal masuk dengan akun email.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSupabaseRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (password !== confirmPassword) {
+      setErrorMsg('Konfirmasi kata sandi tidak cocok.');
+      return;
+    }
+    setSubmitting(true);
+    setErrorMsg(null);
+    setInfoMsg(null);
+    try {
+      const supabase = await getSupabaseClient();
+      if (!supabase) {
+        throw new Error('Autentikasi cloud belum dikonfigurasi.');
+      }
+
+      const { data, error } = await supabase.auth.signUp({
+        email: email.trim(),
+        password,
+        options: {
+          data: {
+            display_name: displayName.trim() || email.trim().split('@')[0],
+          },
+        },
+      });
+
+      if (error) {
+        throw new Error(error.message);
+      }
+
+      if (data.session?.access_token) {
+        setSessionTokenProvider(async () => {
+          const { data: refreshed } = await supabase.auth.getSession();
+          return refreshed.session?.access_token ?? null;
+        });
+
+        const res = await loginWithSupabaseToken(data.session.access_token, {
+          storeName: needsSetup ? storeName : undefined,
+          displayName: displayName.trim() || undefined,
+          restoreBackup: needsSetup ? backupFileInfo?.rawPayload : undefined,
+        });
+        onAuthenticated(res.data);
+        return;
+      }
+
+      setInfoMsg(
+        'Pendaftaran berhasil. Silakan cek kotak masuk email Anda untuk konfirmasi akun, lalu masuk melalui tab Masuk Email.'
+      );
+      setAuthTab('cloud_login');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal mendaftarkan akun baru.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleStaffLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    setErrorMsg(null);
+    setInfoMsg(null);
     try {
       const res = await loginWithCredentials({ username, password });
       onAuthenticated(res.data);
@@ -69,7 +243,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
   };
 
-  const handleSetup = async (e: React.FormEvent) => {
+  const handleLocalSetup = async (e: React.FormEvent) => {
     e.preventDefault();
     if (password !== confirmPassword) {
       setErrorMsg('Konfirmasi kata sandi tidak cocok.');
@@ -77,12 +251,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
     setSubmitting(true);
     setErrorMsg(null);
+    setInfoMsg(null);
     try {
       const res = await setupOwnerAccount({
         username,
         displayName,
         storeName,
         password,
+        restoreBackup: backupFileInfo?.rawPayload,
       });
       onAuthenticated(res.data);
     } catch (err) {
@@ -91,6 +267,46 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       setSubmitting(false);
     }
   };
+
+  const renderBackupRestorePicker = () => (
+    <div className="pt-1 border-t border-zinc-100 dark:border-zinc-800/80 space-y-2">
+      <input
+        ref={backupInputRef}
+        type="file"
+        accept="application/json,.json"
+        onChange={handleSelectBackupFile}
+        className="hidden"
+      />
+      {backupFileInfo ? (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-teal-200 dark:border-teal-900 bg-teal-50/70 dark:bg-teal-950/30 px-3 py-2 text-xs text-teal-800 dark:text-teal-200">
+          <div className="min-w-0">
+            <p className="font-semibold truncate">{backupFileInfo.fileName}</p>
+            <p className="text-[11px] opacity-85">
+              Siap pulihkan {backupFileInfo.productsCount} barang &amp;{' '}
+              {backupFileInfo.transactionsCount} transaksi
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBackupFileInfo(null)}
+            aria-label="Batalkan file backup"
+            className="p-1 rounded-lg hover:bg-teal-100 dark:hover:bg-teal-900/50"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => backupInputRef.current?.click()}
+          className="w-full flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium text-zinc-600 dark:text-zinc-300 bg-zinc-50 hover:bg-zinc-100 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-dashed border-zinc-300 dark:border-zinc-700 rounded-xl transition-colors"
+        >
+          <Upload className="w-3.5 h-3.5" />
+          <span>Punya file backup (.json)? Pulihkan sekaligus</span>
+        </button>
+      )}
+    </div>
+  );
 
   return (
     <div className="min-h-screen bg-[#F5F6F8] text-zinc-900 dark:bg-[#0B0E14] dark:text-zinc-100 flex flex-col">
@@ -131,187 +347,431 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </h1>
             <p className="text-sm sm:text-base text-zinc-600 dark:text-zinc-400 leading-relaxed max-w-xl">
               {needsSetup
-                ? 'Buat akun Pemilik pertama untuk mengelola katalog ISBN, penjualan eceran maupun pak/lusin/rim, pembelian distributor, dan stok opname per rak.'
-                : 'Gunakan akun yang telah didaftarkan oleh Pemilik Toko. Akses kasir, gudang, pembelian, dan laporan otomatis mengikuti peran Anda.'}
+                ? 'Daftarkan akun Pemilik pertama untuk mengelola katalog ISBN, penjualan eceran maupun pak/lusin/rim, pembelian distributor, dan stok opname per rak.'
+                : 'Masuk menggunakan akun email pemilik atau akun staf kasir yang telah didaftarkan. Hak akses otomatis mengikuti peran Anda.'}
             </p>
           </div>
 
-          <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-6 sm:p-7 max-w-md w-full">
+          <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-6 sm:p-7 max-w-md w-full space-y-5">
             {checking ? (
               <p className="text-sm text-zinc-500 dark:text-zinc-400 py-8 text-center">
                 Memeriksa status sistem...
               </p>
-            ) : needsSetup ? (
-              <form onSubmit={handleSetup} className="space-y-4">
-                <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    Nama Toko Buku &amp; ATK *
-                  </label>
-                  <input
-                    required
-                    maxLength={100}
-                    value={storeName}
-                    onChange={(e) => setStoreName(e.target.value)}
-                    placeholder="Contoh: Toko Buku & ATK Pelita Ilmu"
-                    className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    Nama Lengkap Pemilik *
-                  </label>
-                  <input
-                    required
-                    maxLength={100}
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="Contoh: Ahmad Fauzi"
-                    className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    Username Login *
-                  </label>
-                  <div className="relative">
-                    <User className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      required
-                      minLength={3}
-                      maxLength={40}
-                      autoComplete="username"
-                      value={username}
-                      onChange={(e) =>
-                        setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_.-]/g, ''))
-                      }
-                      placeholder="admin"
-                      className="w-full pl-10 pr-3.5 py-2.5 text-sm font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                    />
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                      Kata Sandi *
-                    </label>
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      minLength={6}
-                      autoComplete="new-password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Min. 6 karakter"
-                      className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                      Ulangi Sandi *
-                    </label>
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      minLength={6}
-                      autoComplete="new-password"
-                      value={confirmPassword}
-                      onChange={(e) => setConfirmPassword(e.target.value)}
-                      placeholder="Konfirmasi"
-                      className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                    />
-                  </div>
-                </div>
-
-                <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={showPassword}
-                    onChange={(e) => setShowPassword(e.target.checked)}
-                    className="rounded border-zinc-300 dark:border-zinc-700 text-brand-700 focus:ring-brand-600"
-                  />
-                  Tampilkan kata sandi
-                </label>
-
-                {errorMsg && (
-                  <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl px-3.5 py-2.5">
-                    {errorMsg}
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="w-full flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-brand-700 hover:bg-brand-800 active:scale-[0.99] rounded-xl transition-all duration-150 disabled:opacity-60"
-                >
-                  <span>{submitting ? 'Menyiapkan Toko...' : 'Buat Akun Pemilik & Masuk'}</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              </form>
             ) : (
-              <form onSubmit={handleLogin} className="space-y-4">
-                <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    Username
-                  </label>
-                  <div className="relative">
-                    <User className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      required
-                      autoComplete="username"
-                      value={username}
-                      onChange={(e) => setUsername(e.target.value)}
-                      placeholder="Masukkan username Anda"
-                      className="w-full pl-10 pr-3.5 py-2.5 text-sm font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    Kata Sandi
-                  </label>
-                  <div className="relative">
-                    <Lock className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      autoComplete="current-password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Masukkan kata sandi"
-                      className="w-full pl-10 pr-10 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
-                    />
+              <>
+                {supabaseReady && (
+                  <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/70 dark:border-zinc-800">
                     <button
                       type="button"
-                      onClick={() => setShowPassword((prev) => !prev)}
-                      aria-label="Tampilkan sandi"
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                      onClick={() => switchTab('cloud_login')}
+                      className={`px-2.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                        authTab === 'cloud_login'
+                          ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-xs'
+                          : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+                      }`}
                     >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      Masuk Email
                     </button>
-                  </div>
-                </div>
-
-                {errorMsg && (
-                  <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl px-3.5 py-2.5">
-                    {errorMsg}
+                    <button
+                      type="button"
+                      onClick={() => switchTab('cloud_register')}
+                      className={`px-2.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                        authTab === 'cloud_register'
+                          ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-xs'
+                          : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+                      }`}
+                    >
+                      Daftar Baru
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchTab('staff_login')}
+                      className={`px-2.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                        authTab === 'staff_login'
+                          ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-xs'
+                          : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+                      }`}
+                    >
+                      Staf / Kasir
+                    </button>
                   </div>
                 )}
 
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="w-full flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-brand-700 hover:bg-brand-800 active:scale-[0.99] rounded-xl transition-all duration-150 disabled:opacity-60"
-                >
-                  <span>{submitting ? 'Memverifikasi...' : 'Masuk ke Terminal Kasir'}</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
+                {infoMsg && (
+                  <div className="flex items-start gap-2 text-xs text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 rounded-xl px-3.5 py-2.5">
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+                    <span>{infoMsg}</span>
+                  </div>
+                )}
 
-                <p className="text-xs text-zinc-500 dark:text-zinc-400 pt-2.5 border-t border-zinc-100 dark:border-zinc-800/80">
-                  Belum memiliki akun? Hubungi Pemilik Toko untuk pendaftaran username dan level
-                  hak akses Anda.
-                </p>
-              </form>
+                {/* TAB 1: SUPABASE AUTH LOGIN (EMAIL & PASSWORD) */}
+                {supabaseReady && authTab === 'cloud_login' && (
+                  <form onSubmit={handleSupabaseLogin} className="space-y-4">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                        Alamat Email
+                      </label>
+                      <div className="relative">
+                        <Mail className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="email"
+                          required
+                          autoComplete="email"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          placeholder="nama@tokoanda.com"
+                          className="w-full pl-10 pr-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                        Kata Sandi
+                      </label>
+                      <div className="relative">
+                        <Lock className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type={showPassword ? 'text' : 'password'}
+                          required
+                          autoComplete="current-password"
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="Masukkan kata sandi"
+                          className="w-full pl-10 pr-10 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((prev) => !prev)}
+                          aria-label="Tampilkan sandi"
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                        >
+                          {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {needsSetup && renderBackupRestorePicker()}
+
+                    {errorMsg && (
+                      <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl px-3.5 py-2.5">
+                        {errorMsg}
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-brand-700 hover:bg-brand-800 active:scale-[0.99] rounded-xl transition-all duration-150 disabled:opacity-60"
+                    >
+                      <span>{submitting ? 'Memverifikasi...' : 'Masuk ke Terminal Kasir'}</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  </form>
+                )}
+
+                {/* TAB 2: SUPABASE AUTH REGISTER */}
+                {supabaseReady && authTab === 'cloud_register' && (
+                  <form onSubmit={handleSupabaseRegister} className="space-y-4">
+                    {needsSetup && (
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                          Nama Toko Buku &amp; ATK *
+                        </label>
+                        <input
+                          required
+                          maxLength={100}
+                          value={storeName}
+                          onChange={(e) => setStoreName(e.target.value)}
+                          placeholder="Contoh: Toko Buku & ATK Pelita Ilmu"
+                          className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                        />
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                        Nama Lengkap *
+                      </label>
+                      <input
+                        required
+                        maxLength={100}
+                        value={displayName}
+                        onChange={(e) => setDisplayName(e.target.value)}
+                        placeholder="Contoh: Ahmad Fauzi"
+                        className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                        Alamat Email *
+                      </label>
+                      <div className="relative">
+                        <Mail className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="email"
+                          required
+                          autoComplete="email"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          placeholder="pemilik@tokoanda.com"
+                          className="w-full pl-10 pr-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                          Kata Sandi *
+                        </label>
+                        <input
+                          type={showPassword ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          autoComplete="new-password"
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="Min. 6 karakter"
+                          className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                          Ulangi Sandi *
+                        </label>
+                        <input
+                          type={showPassword ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          autoComplete="new-password"
+                          value={confirmPassword}
+                          onChange={(e) => setConfirmPassword(e.target.value)}
+                          placeholder="Konfirmasi"
+                          className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                        />
+                      </div>
+                    </div>
+
+                    <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={showPassword}
+                        onChange={(e) => setShowPassword(e.target.checked)}
+                        className="rounded border-zinc-300 dark:border-zinc-700 text-brand-700 focus:ring-brand-600"
+                      />
+                      Tampilkan kata sandi
+                    </label>
+
+                    {needsSetup && renderBackupRestorePicker()}
+
+                    {errorMsg && (
+                      <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl px-3.5 py-2.5">
+                        {errorMsg}
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-brand-700 hover:bg-brand-800 active:scale-[0.99] rounded-xl transition-all duration-150 disabled:opacity-60"
+                    >
+                      <span>
+                        {submitting
+                          ? 'Mendaftarkan Akun...'
+                          : backupFileInfo
+                            ? 'Daftar & Pulihkan Data Toko'
+                            : 'Daftar Akun & Masuk'}
+                      </span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  </form>
+                )}
+
+                {/* TAB 3 (OR FALLBACK): LOCAL SETUP / STAFF USERNAME & PASSWORD LOGIN */}
+                {(!supabaseReady || authTab === 'staff_login') &&
+                  (needsSetup && !supabaseReady ? (
+                    <form onSubmit={handleLocalSetup} className="space-y-4">
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                          Nama Toko Buku &amp; ATK *
+                        </label>
+                        <input
+                          required
+                          maxLength={100}
+                          value={storeName}
+                          onChange={(e) => setStoreName(e.target.value)}
+                          placeholder="Contoh: Toko Buku & ATK Pelita Ilmu"
+                          className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                          Nama Lengkap Pemilik *
+                        </label>
+                        <input
+                          required
+                          maxLength={100}
+                          value={displayName}
+                          onChange={(e) => setDisplayName(e.target.value)}
+                          placeholder="Contoh: Ahmad Fauzi"
+                          className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                          Username Login *
+                        </label>
+                        <div className="relative">
+                          <User className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            required
+                            minLength={3}
+                            maxLength={40}
+                            autoComplete="username"
+                            value={username}
+                            onChange={(e) =>
+                              setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_.-]/g, ''))
+                            }
+                            placeholder="admin"
+                            className="w-full pl-10 pr-3.5 py-2.5 text-sm font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                          />
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="space-y-1.5">
+                          <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                            Kata Sandi *
+                          </label>
+                          <input
+                            type={showPassword ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            autoComplete="new-password"
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            placeholder="Min. 6 karakter"
+                            className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                            Ulangi Sandi *
+                          </label>
+                          <input
+                            type={showPassword ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            autoComplete="new-password"
+                            value={confirmPassword}
+                            onChange={(e) => setConfirmPassword(e.target.value)}
+                            placeholder="Konfirmasi"
+                            className="w-full px-3.5 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                          />
+                        </div>
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={showPassword}
+                          onChange={(e) => setShowPassword(e.target.checked)}
+                          className="rounded border-zinc-300 dark:border-zinc-700 text-brand-700 focus:ring-brand-600"
+                        />
+                        Tampilkan kata sandi
+                      </label>
+
+                      {renderBackupRestorePicker()}
+
+                      {errorMsg && (
+                        <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl px-3.5 py-2.5">
+                          {errorMsg}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={submitting}
+                        className="w-full flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-brand-700 hover:bg-brand-800 active:scale-[0.99] rounded-xl transition-all duration-150 disabled:opacity-60"
+                      >
+                        <span>
+                          {submitting
+                            ? 'Menyiapkan Toko...'
+                            : backupFileInfo
+                              ? 'Buat Akun & Pulihkan Data Toko'
+                              : 'Buat Akun Pemilik & Masuk'}
+                        </span>
+                        <ArrowRight className="w-4 h-4" />
+                      </button>
+                    </form>
+                  ) : (
+                    <form onSubmit={handleStaffLogin} className="space-y-4">
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                          Username
+                        </label>
+                        <div className="relative">
+                          <User className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            required
+                            autoComplete="username"
+                            value={username}
+                            onChange={(e) => setUsername(e.target.value)}
+                            placeholder="Masukkan username staf / kasir"
+                            className="w-full pl-10 pr-3.5 py-2.5 text-sm font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                          Kata Sandi
+                        </label>
+                        <div className="relative">
+                          <Lock className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type={showPassword ? 'text' : 'password'}
+                            required
+                            autoComplete="current-password"
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            placeholder="Masukkan kata sandi"
+                            className="w-full pl-10 pr-10 py-2.5 text-sm bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:bg-white dark:focus:bg-zinc-950 focus:outline-none focus:border-brand-600 focus:ring-4 focus:ring-brand-600/10 transition-all"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPassword((prev) => !prev)}
+                            aria-label="Tampilkan sandi"
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                          >
+                            {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      {errorMsg && (
+                        <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl px-3.5 py-2.5">
+                          {errorMsg}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={submitting}
+                        className="w-full flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-brand-700 hover:bg-brand-800 active:scale-[0.99] rounded-xl transition-all duration-150 disabled:opacity-60"
+                      >
+                        <span>{submitting ? 'Memverifikasi...' : 'Masuk ke Terminal Kasir'}</span>
+                        <ArrowRight className="w-4 h-4" />
+                      </button>
+
+                      <p className="text-xs text-zinc-500 dark:text-zinc-400 pt-2.5 border-t border-zinc-100 dark:border-zinc-800/80">
+                        Belum memiliki akun staf? Hubungi Pemilik Toko untuk pendaftaran username dan
+                        level hak akses Anda.
+                      </p>
+                    </form>
+                  ))}
+              </>
             )}
           </div>
         </div>
@@ -321,7 +781,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           <div className="relative w-full rounded-2xl overflow-hidden border border-zinc-200/80 dark:border-zinc-800 bg-zinc-900 min-h-[340px] lg:h-full">
             {!imgFailed ? (
               <img
-                src={HERO_IMAGE_PATH}
+                src={heroCounterImage}
                 alt="Meja kasir Toko Buku dan ATK KasirNusa"
                 referrerPolicy="no-referrer"
                 onError={() => setImgFailed(true)}

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  Cloud,
   Database,
   Download,
   Edit3,
@@ -9,6 +10,7 @@ import {
   KeyRound,
   Lock,
   Plus,
+  RefreshCw,
   Save,
   Search,
   Shield,
@@ -34,12 +36,16 @@ import {
 } from '../types/pos';
 import { formatDateTime, formatNumber, formatRupiah } from '../lib/pricing';
 import {
+  CloudStorageFileItem,
   deleteUserAccountApi,
   downloadBackupApi,
+  listStorageFilesApi,
   restoreBackupApi,
+  restoreCloudBackupApi,
   saveUserAccountApi,
   updateRolePermissionsApi,
   updateStoreSettingsApi,
+  uploadStorageFileApi,
 } from '../lib/apiClient';
 
 interface SettingsViewProps {
@@ -119,6 +125,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   } | null>(null);
   const [restoring, setRestoring] = useState(false);
   const restoreFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [cloudStorageEnabled, setCloudStorageEnabled] = useState(false);
+  const [cloudBackups, setCloudBackups] = useState<CloudStorageFileItem[]>([]);
+  const [loadingCloudBackups, setLoadingCloudBackups] = useState(false);
+  const [uploadingCloudBackup, setUploadingCloudBackup] = useState(false);
+  const [restoringCloudPath, setRestoringCloudPath] = useState<string | null>(null);
 
   // Users CRUD state
   const [userModalOpen, setUserModalOpen] = useState(false);
@@ -155,6 +166,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setActiveTab('users');
     }
   }, [canManageUsers, canAuditBackup, activeTab]);
+
+  const loadCloudBackups = async () => {
+    setLoadingCloudBackups(true);
+    try {
+      const res = await listStorageFilesApi('backups');
+      setCloudStorageEnabled(res.enabled);
+      setCloudBackups(res.files || []);
+    } catch {
+      setCloudStorageEnabled(false);
+    } finally {
+      setLoadingCloudBackups(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'backup' && canAuditBackup) {
+      loadCloudBackups();
+    }
+  }, [activeTab, canAuditBackup]);
 
   useEffect(() => {
     setPermDraft(store.permissions);
@@ -429,6 +459,61 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
     } finally {
       setRestoring(false);
+    }
+  };
+
+  const handleUploadBackupToCloud = async () => {
+    setUploadingCloudBackup(true);
+    setBackupNotice(null);
+    try {
+      const payload = await downloadBackupApi();
+      const jsonStr = JSON.stringify(payload, null, 2);
+      const bytes = new TextEncoder().encode(jsonStr);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      const contentBase64 = btoa(binary);
+      const stamp = new Date().toISOString().slice(0, 10);
+      const res = await uploadStorageFileApi({
+        folder: 'backups',
+        fileName: `kasirnusa-backup-${stamp}.json`,
+        contentBase64,
+        contentType: 'application/json',
+      });
+      await loadCloudBackups();
+      await onRefreshState();
+      setBackupNotice({
+        type: 'ok',
+        text: `Backup berhasil diunggah ke Cloud Storage (${res.file.name}).`,
+      });
+    } catch (err) {
+      setBackupNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal mengunggah backup ke Cloud Storage.',
+      });
+    } finally {
+      setUploadingCloudBackup(false);
+    }
+  };
+
+  const handleRestoreCloudBackup = async (file: CloudStorageFileItem) => {
+    setRestoringCloudPath(file.path);
+    setBackupNotice(null);
+    try {
+      const res = await restoreCloudBackupApi(file.path);
+      await onRefreshState();
+      setBackupNotice({
+        type: 'ok',
+        text: `Restore dari Cloud Storage berhasil! Dimuat ${formatNumber(res.restoredCounts.products)} barang dan ${formatNumber(res.restoredCounts.transactions)} transaksi.`,
+      });
+    } catch (err) {
+      setBackupNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal memulihkan backup dari Cloud Storage.',
+      });
+    } finally {
+      setRestoringCloudPath(null);
     }
   };
 
@@ -1273,6 +1358,81 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
           </div>
+
+          {cloudStorageEnabled && (
+            <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] p-5 space-y-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <div className="flex items-center gap-2 text-zinc-900 dark:text-zinc-100">
+                    <Cloud className="h-5 w-5 text-brand-700 dark:text-brand-500" />
+                    <h3 className="text-base font-semibold">Arsip Backup Cloud Storage</h3>
+                  </div>
+                  <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">
+                    Simpan salinan cadangan langsung ke bucket Cloud Storage terenkripsi dan pulihkan kapan saja dari perangkat mana pun.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={loadCloudBackups}
+                    disabled={loadingCloudBackups}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 px-3 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-60"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loadingCloudBackups ? 'animate-spin' : ''}`} />
+                    Muat Ulang
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleUploadBackupToCloud}
+                    disabled={uploadingCloudBackup}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-brand-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-brand-800 disabled:opacity-60"
+                  >
+                    <Cloud className="h-3.5 w-3.5" />
+                    {uploadingCloudBackup ? 'Mengunggah...' : 'Simpan Backup ke Cloud'}
+                  </button>
+                </div>
+              </div>
+
+              {loadingCloudBackups ? (
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 py-4 text-center">
+                  Memuat daftar cadangan cloud...
+                </p>
+              ) : cloudBackups.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 px-4 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                  Belum ada arsip backup di Cloud Storage. Klik tombol &ldquo;Simpan Backup ke Cloud&rdquo; untuk membuat cadangan pertama.
+                </div>
+              ) : (
+                <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80 rounded-xl border border-zinc-200/80 dark:border-zinc-800 overflow-hidden">
+                  {cloudBackups.map((file) => (
+                    <div
+                      key={file.path}
+                      className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between px-4 py-3 text-xs bg-zinc-50/40 dark:bg-zinc-900/30"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-mono font-semibold text-zinc-800 dark:text-zinc-200 truncate">
+                          {file.name}
+                        </p>
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                          {formatDateTime(file.createdAt)} · {(file.size / 1024).toFixed(1)} KB
+                        </p>
+                      </div>
+                      {canRestoreBackup && (
+                        <button
+                          type="button"
+                          onClick={() => handleRestoreCloudBackup(file)}
+                          disabled={restoringCloudPath !== null}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 disabled:opacity-60 shrink-0"
+                        >
+                          <Upload className="h-3.5 w-3.5" />
+                          {restoringCloudPath === file.path ? 'Memulihkan...' : 'Pulihkan'}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

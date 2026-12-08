@@ -40,9 +40,17 @@ import { ExcelProductRow } from './excelImport';
 
 // Session token is held strictly in JS memory (never localStorage or sessionStorage)
 let sessionToken: string | null = null;
+let tokenProvider: (() => Promise<string | null>) | null = null;
 
 export function setSessionToken(token: string | null): void {
   sessionToken = token;
+  if (!token) {
+    tokenProvider = null;
+  }
+}
+
+export function setSessionTokenProvider(provider: (() => Promise<string | null>) | null): void {
+  tokenProvider = provider;
 }
 
 export function getSessionToken(): string | null {
@@ -50,6 +58,15 @@ export function getSessionToken(): string | null {
 }
 
 async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  if (tokenProvider) {
+    try {
+      const fresh = await tokenProvider();
+      if (fresh) sessionToken = fresh;
+    } catch {
+      // Fall back to current in-memory token if provider fails transiently
+    }
+  }
+
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((options.headers as Record<string, string>) || {}),
@@ -70,8 +87,37 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
   return data as T;
 }
 
-export async function fetchAuthStatus(): Promise<{ needsSetup: boolean; storeName: string }> {
+export async function fetchAuthStatus(): Promise<{
+  needsSetup: boolean;
+  storeName: string;
+  supabaseEnabled?: boolean;
+}> {
   return apiRequest('/api/auth/status');
+}
+
+export async function loginWithSupabaseToken(
+  accessToken: string,
+  options?: {
+    storeName?: string;
+    displayName?: string;
+    restoreBackup?: Record<string, unknown>;
+  }
+): Promise<{ token: string; data: BootstrapPayload }> {
+  setSessionToken(accessToken);
+  const res = await apiRequest<{ token: string; data: BootstrapPayload }>(
+    '/api/auth/supabase/session',
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({
+        storeName: options?.storeName,
+        displayName: options?.displayName,
+        restoreBackup: options?.restoreBackup,
+      }),
+    }
+  );
+  setSessionToken(res.token);
+  return res;
 }
 
 export async function setupOwnerAccount(payload: {
@@ -79,7 +125,9 @@ export async function setupOwnerAccount(payload: {
   displayName: string;
   storeName: string;
   password: string;
+  restoreBackup?: Record<string, unknown>;
 }): Promise<{ token: string; data: BootstrapPayload }> {
+  setSessionTokenProvider(null);
   const res = await apiRequest<{ token: string; data: BootstrapPayload }>('/api/auth/setup', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -92,6 +140,7 @@ export async function loginWithCredentials(payload: {
   username: string;
   password: string;
 }): Promise<{ token: string; data: BootstrapPayload }> {
+  setSessionTokenProvider(null);
   const res = await apiRequest<{ token: string; data: BootstrapPayload }>('/api/auth/login', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -584,5 +633,45 @@ export async function restoreBackupApi(
   return apiRequest('/api/system/restore', {
     method: 'POST',
     body: JSON.stringify(backupJson),
+  });
+}
+
+// Supabase Storage (Cloud Backup & File Upload)
+export interface CloudStorageFileItem {
+  name: string;
+  path: string;
+  folder: string;
+  size: number;
+  contentType: string;
+  createdAt: string;
+}
+
+export async function uploadStorageFileApi(payload: {
+  folder: 'backups' | 'imports' | 'attachments';
+  fileName: string;
+  contentBase64: string;
+  contentType: string;
+}): Promise<{ file: CloudStorageFileItem }> {
+  return apiRequest('/api/storage/upload', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listStorageFilesApi(
+  folder: 'backups' | 'imports' | 'attachments' = 'backups'
+): Promise<{ enabled: boolean; files: CloudStorageFileItem[] }> {
+  return apiRequest(`/api/storage/files?folder=${encodeURIComponent(folder)}`, {
+    method: 'GET',
+  });
+}
+
+export async function restoreCloudBackupApi(path: string): Promise<{
+  ok: boolean;
+  restoredCounts: { products: number; transactions: number; members: number; branches: number };
+}> {
+  return apiRequest('/api/storage/restore', {
+    method: 'POST',
+    body: JSON.stringify({ path }),
   });
 }

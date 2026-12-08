@@ -37,6 +37,7 @@ import {
   ProductPayload,
   saveProductApi,
   transferBranchStockApi,
+  uploadStorageFileApi,
 } from '../lib/apiClient';
 import {
   downloadExcelTemplate,
@@ -411,15 +412,36 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
   };
 
+  const importFileArchiveRef = useRef<{
+    fileName: string;
+    contentBase64: string;
+    contentType: string;
+  } | null>(null);
+
   const handleExcelFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setImportError(null);
     setImportResultMsg(null);
     setImportFileName(file.name);
+    importFileArchiveRef.current = null;
     try {
       const parsed = await parseExcelProductsFile(file);
       setImportRows(parsed);
+      if (file.size <= 8 * 1024 * 1024) {
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        importFileArchiveRef.current = {
+          fileName: file.name,
+          contentBase64: btoa(binary),
+          contentType:
+            file.type || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        };
+      }
     } catch (err) {
       setImportRows([]);
       setImportError(err instanceof Error ? err.message : 'Gagal membaca file Excel.');
@@ -434,6 +456,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setImportError(null);
     try {
       const res = await importExcelProductsApi(validImportRows, activeBranch.id);
+      if (importFileArchiveRef.current) {
+        uploadStorageFileApi({
+          folder: 'imports',
+          ...importFileArchiveRef.current,
+        }).catch(() => {
+          // Non-blocking archive when Supabase Storage is inactive
+        });
+        importFileArchiveRef.current = null;
+      }
       await onRefreshState();
       setImportResultMsg(
         `Import selesai ke ${activeBranch.name}: ${res.createdCount} barang baru ditambahkan, ${res.updatedCount} SKU diperbarui.`
