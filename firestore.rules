@@ -1,0 +1,561 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Primitives & Helpers
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'coolalif36@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function storeDoc(storeId) {
+      return get(/databases/$(database)/documents/stores/$(storeId));
+    }
+
+    function storeExists(storeId) {
+      return exists(/databases/$(database)/documents/stores/$(storeId));
+    }
+
+    function staffDoc(storeId, uid) {
+      return get(/databases/$(database)/documents/stores/$(storeId)/staff/$(uid));
+    }
+
+    function staffExists(storeId, uid) {
+      return exists(/databases/$(database)/documents/stores/$(storeId)/staff/$(uid));
+    }
+
+    function isStoreOwner(storeId) {
+      return isSignedIn() && storeExists(storeId) && storeDoc(storeId).data.ownerId == request.auth.uid;
+    }
+
+    function isStoreActiveStaff(storeId) {
+      return isSignedIn() && storeExists(storeId) && staffExists(storeId, request.auth.uid) &&
+        staffDoc(storeId, request.auth.uid).data.active == true;
+    }
+
+    function isStoreMember(storeId) {
+      return isStoreOwner(storeId) || isStoreActiveStaff(storeId);
+    }
+
+    function isStoreManagerOrOwner(storeId) {
+      return isStoreOwner(storeId) || (
+        isStoreActiveStaff(storeId) &&
+        staffDoc(storeId, request.auth.uid).data.role in ['owner', 'manager']
+      );
+    }
+
+    // =========================================================================
+    // Validation Blueprints (Anti-Update-Gap)
+    // =========================================================================
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'defaultStoreId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'defaultStoreId', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == uid && data.uid == request.auth.uid && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.defaultStoreId is string && isValidId(data.defaultStoreId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'updatedAt'])
+        && data.uid is string && data.uid == uid && data.uid == request.auth.uid && isValidId(data.uid)
+        && data.email is string && data.email.size() <= 160
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStore(data, storeId) {
+      return data.keys().hasAll([
+          'storeId', 'ownerId', 'name', 'address', 'phone', 'taxRate',
+          'receiptFooter', 'silverThreshold', 'goldThreshold', 'platinumThreshold',
+          'pointsPerAmount', 'seededDemo', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'storeId', 'ownerId', 'name', 'address', 'phone', 'taxRate',
+          'receiptFooter', 'silverThreshold', 'goldThreshold', 'platinumThreshold',
+          'pointsPerAmount', 'seededDemo', 'createdAt', 'updatedAt'
+        ])
+        && data.storeId is string && data.storeId == storeId && isValidId(data.storeId)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.address is string && data.address.size() <= 200
+        && data.phone is string && data.phone.size() <= 30
+        && data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 30
+        && data.receiptFooter is string && data.receiptFooter.size() <= 200
+        && data.silverThreshold is number && data.silverThreshold >= 0
+        && data.goldThreshold is number && data.goldThreshold >= data.silverThreshold
+        && data.platinumThreshold is number && data.platinumThreshold >= data.goldThreshold
+        && data.pointsPerAmount is number && data.pointsPerAmount >= 100 && data.pointsPerAmount <= 10000000
+        && data.seededDemo is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStaffMember(data, storeId, staffUid) {
+      return data.keys().hasAll(['uid', 'storeId', 'ownerId', 'displayName', 'role', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'storeId', 'ownerId', 'displayName', 'role', 'active', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == staffUid && isValidId(data.uid)
+        && data.storeId is string && data.storeId == storeId && isValidId(data.storeId)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role is string && data.role in ['owner', 'manager', 'cashier']
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data, storeId) {
+      return data.keys().hasAll([
+          'storeId', 'ownerId', 'sku', 'barcode', 'name', 'category', 'unit',
+          'costPrice', 'priceRetail', 'priceMember', 'priceGold', 'priceWholesale',
+          'wholesaleMinQty', 'stock', 'minStock', 'active', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'storeId', 'ownerId', 'sku', 'barcode', 'name', 'category', 'unit',
+          'costPrice', 'priceRetail', 'priceMember', 'priceGold', 'priceWholesale',
+          'wholesaleMinQty', 'stock', 'minStock', 'active', 'createdAt', 'updatedAt'
+        ])
+        && data.storeId is string && data.storeId == storeId && isValidId(data.storeId)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 40 && data.sku.matches('^[a-zA-Z0-9_\\-\\.]+$')
+        && data.barcode is string && data.barcode.size() <= 64
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 60
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 24
+        && data.costPrice is number && data.costPrice >= 0
+        && data.priceRetail is number && data.priceRetail >= 0
+        && data.priceMember is number && data.priceMember >= 0
+        && data.priceGold is number && data.priceGold >= 0
+        && data.priceWholesale is number && data.priceWholesale >= 0
+        && data.wholesaleMinQty is number && data.wholesaleMinQty >= 1 && data.wholesaleMinQty <= 100000
+        && data.stock is number && data.stock >= 0 && data.stock <= 10000000
+        && data.minStock is number && data.minStock >= 0 && data.minStock <= 1000000
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data, storeId) {
+      return data.keys().hasAll([
+          'storeId', 'ownerId', 'memberCode', 'name', 'tier',
+          'points', 'totalSpent', 'transactionCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'storeId', 'ownerId', 'memberCode', 'name', 'tier',
+          'points', 'totalSpent', 'transactionCount', 'createdAt', 'updatedAt'
+        ])
+        && data.storeId is string && data.storeId == storeId && isValidId(data.storeId)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.memberCode is string && data.memberCode.size() >= 1 && data.memberCode.size() <= 32 && data.memberCode.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.tier is string && data.tier in ['regular', 'silver', 'gold', 'platinum']
+        && data.points is number && data.points >= 0
+        && data.totalSpent is number && data.totalSpent >= 0
+        && data.transactionCount is number && data.transactionCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMemberContact(data, storeId) {
+      return data.keys().hasAll(['storeId', 'ownerId', 'phone', 'email', 'address', 'notes', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'ownerId', 'phone', 'email', 'address', 'notes', 'updatedAt'])
+        && data.storeId is string && data.storeId == storeId && isValidId(data.storeId)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.phone is string && data.phone.size() <= 30
+        && data.email is string && data.email.size() <= 160
+        && data.address is string && data.address.size() <= 200
+        && data.notes is string && data.notes.size() <= 200
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data, storeId) {
+      return data.keys().hasAll([
+          'storeId', 'ownerId', 'invoiceNumber', 'cashierId', 'cashierName',
+          'memberId', 'memberName', 'memberTier', 'priceMode',
+          'itemCount', 'itemsSummary', 'subtotal', 'discountAmount',
+          'taxRate', 'taxAmount', 'grandTotal', 'totalCost', 'grossProfit',
+          'paymentMethod', 'amountPaid', 'changeAmount', 'status', 'notes',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'storeId', 'ownerId', 'invoiceNumber', 'cashierId', 'cashierName',
+          'memberId', 'memberName', 'memberTier', 'priceMode',
+          'itemCount', 'itemsSummary', 'subtotal', 'discountAmount',
+          'taxRate', 'taxAmount', 'grandTotal', 'totalCost', 'grossProfit',
+          'paymentMethod', 'amountPaid', 'changeAmount', 'status', 'notes',
+          'createdAt', 'updatedAt'
+        ])
+        && data.storeId is string && data.storeId == storeId && isValidId(data.storeId)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 40 && data.invoiceNumber.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.cashierId is string && isValidId(data.cashierId)
+        && data.cashierName is string && data.cashierName.size() >= 1 && data.cashierName.size() <= 100
+        && data.memberId is string && (data.memberId == '' || isValidId(data.memberId))
+        && data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 100
+        && data.memberTier is string && data.memberTier in ['walkin', 'regular', 'silver', 'gold', 'platinum']
+        && data.priceMode is string && data.priceMode in ['auto', 'retail', 'member', 'gold', 'wholesale']
+        && data.itemCount is number && data.itemCount >= 1 && data.itemCount <= 10000
+        && data.itemsSummary is string && data.itemsSummary.size() >= 1 && data.itemsSummary.size() <= 300
+        && data.subtotal is number && data.subtotal >= 0
+        && data.discountAmount is number && data.discountAmount >= 0
+        && data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 30
+        && data.taxAmount is number && data.taxAmount >= 0
+        && data.grandTotal is number && data.grandTotal >= 0
+        && data.totalCost is number && data.totalCost >= 0
+        && data.grossProfit is number
+        && data.paymentMethod is string && data.paymentMethod in ['cash', 'qris', 'transfer', 'card']
+        && data.amountPaid is number && data.amountPaid >= 0
+        && data.changeAmount is number && data.changeAmount >= 0
+        && data.status is string && data.status in ['completed', 'voided']
+        && data.notes is string && data.notes.size() <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransactionItem(data, storeId, transactionId) {
+      return data.keys().hasAll([
+          'storeId', 'ownerId', 'transactionId', 'productId', 'sku',
+          'productName', 'unit', 'qty', 'unitPrice', 'costPrice',
+          'appliedTier', 'lineTotal', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'storeId', 'ownerId', 'transactionId', 'productId', 'sku',
+          'productName', 'unit', 'qty', 'unitPrice', 'costPrice',
+          'appliedTier', 'lineTotal', 'createdAt'
+        ])
+        && data.storeId is string && data.storeId == storeId && isValidId(data.storeId)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.transactionId is string && data.transactionId == transactionId && isValidId(data.transactionId)
+        && data.productId is string && isValidId(data.productId)
+        && data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 40
+        && data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 120
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 24
+        && data.qty is number && data.qty >= 1 && data.qty <= 100000
+        && data.unitPrice is number && data.unitPrice >= 0
+        && data.costPrice is number && data.costPrice >= 0
+        && data.appliedTier is string && data.appliedTier in ['retail', 'member', 'gold', 'wholesale']
+        && data.lineTotal is number && data.lineTotal >= 0
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStockLog(data, storeId) {
+      return data.keys().hasAll([
+          'storeId', 'ownerId', 'productId', 'productName', 'type',
+          'quantityChange', 'stockBefore', 'stockAfter', 'reason',
+          'referenceId', 'actorId', 'actorName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'storeId', 'ownerId', 'productId', 'productName', 'type',
+          'quantityChange', 'stockBefore', 'stockAfter', 'reason',
+          'referenceId', 'actorId', 'actorName', 'createdAt'
+        ])
+        && data.storeId is string && data.storeId == storeId && isValidId(data.storeId)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.productId is string && isValidId(data.productId)
+        && data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 120
+        && data.type is string && data.type in ['sale', 'restock', 'adjustment', 'void_return']
+        && data.quantityChange is number
+        && data.stockBefore is number && data.stockBefore >= 0
+        && data.stockAfter is number && data.stockAfter >= 0
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 200
+        && data.referenceId is string && data.referenceId.size() <= 128
+        && data.actorId is string && data.actorId == request.auth.uid && isValidId(data.actorId)
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
+        && data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    // Platform Admin Registry (read-only for self/admin, writes blocked on client)
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // Users (Non-PII Profile + Isolated Private Info)
+    match /users/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (request.auth.uid == uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'defaultStoreId', 'updatedAt']))
+        );
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if isSignedIn() && docId == 'info' && (request.auth.uid == uid || isAdmin());
+        allow list: if false;
+        allow create: if isVerified() && docId == 'info'
+          && isValidUserPrivateInfo(incoming(), uid)
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified() && docId == 'info'
+          && isValidUserPrivateInfo(incoming(), uid)
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (request.auth.uid == uid && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+    }
+
+    // Stores & Master-Gated Subcollections
+    match /stores/{storeId} {
+      allow get: if isSignedIn() && isValidId(storeId) && (isStoreMember(storeId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(storeId)
+        && storeId == request.auth.uid
+        && isValidStore(incoming(), storeId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(storeId)
+        && isValidStore(incoming(), storeId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().storeId == existing().storeId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isStoreOwner(storeId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'address', 'phone', 'taxRate', 'receiptFooter',
+            'silverThreshold', 'goldThreshold', 'platinumThreshold',
+            'pointsPerAmount', 'seededDemo', 'updatedAt'
+          ]))
+        );
+      allow delete: if isAdmin();
+
+      // Staff RBAC subcollection
+      match /staff/{staffUid} {
+        allow get: if isSignedIn() && isValidId(storeId) && isValidId(staffUid)
+          && (isStoreMember(storeId) || request.auth.uid == staffUid || isAdmin());
+        allow list: if isSignedIn() && resource.data.storeId == storeId && (isStoreMember(storeId) || isAdmin());
+        allow create: if isVerified() && isValidId(storeId) && isValidId(staffUid)
+          && isValidStaffMember(incoming(), storeId, staffUid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/stores/$(storeId))
+          && incoming().ownerId == getAfter(/databases/$(database)/documents/stores/$(storeId)).data.ownerId
+          && (
+            isAdmin() ||
+            (staffUid == request.auth.uid && storeId == request.auth.uid && incoming().role == 'owner' && incoming().ownerId == request.auth.uid) ||
+            (isStoreOwner(storeId) && incoming().role in ['manager', 'cashier'])
+          );
+        allow update: if isVerified() && isValidId(storeId) && isValidId(staffUid)
+          && isValidStaffMember(incoming(), storeId, staffUid)
+          && incoming().uid == existing().uid
+          && incoming().storeId == existing().storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (isStoreOwner(storeId) && staffUid != request.auth.uid && incoming().role in ['manager', 'cashier']
+              && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'active', 'updatedAt'])) ||
+            (isStoreOwner(storeId) && staffUid == request.auth.uid && incoming().role == 'owner' && incoming().active == true
+              && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+          );
+        allow delete: if isVerified() && isValidId(storeId) && isValidId(staffUid)
+          && (isAdmin() || (isStoreOwner(storeId) && staffUid != request.auth.uid));
+      }
+
+      // Products (Multi-pricing & Real-time Stock)
+      match /products/{productId} {
+        allow get: if isSignedIn() && isValidId(storeId) && isValidId(productId) && (isStoreMember(storeId) || isAdmin());
+        allow list: if isSignedIn() && resource.data.storeId == storeId && (isStoreMember(storeId) || isAdmin());
+        allow create: if isVerified() && isValidId(storeId) && isValidId(productId)
+          && isValidProduct(incoming(), storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && storeExists(storeId)
+          && incoming().ownerId == storeDoc(storeId).data.ownerId
+          && (isStoreManagerOrOwner(storeId) || isAdmin());
+        allow update: if isVerified() && isValidId(storeId) && isValidId(productId)
+          && isValidProduct(incoming(), storeId)
+          && incoming().storeId == existing().storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (isStoreManagerOrOwner(storeId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'sku', 'barcode', 'name', 'category', 'unit', 'costPrice',
+              'priceRetail', 'priceMember', 'priceGold', 'priceWholesale',
+              'wholesaleMinQty', 'stock', 'minStock', 'active', 'updatedAt'
+            ])) ||
+            (isStoreActiveStaff(storeId) && incoming().stock <= existing().stock
+              && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt']))
+          );
+        allow delete: if isVerified() && isValidId(storeId) && isValidId(productId)
+          && (isStoreOwner(storeId) || isAdmin());
+      }
+
+      // Members (Non-PII Loyalty Profiles)
+      match /members/{memberId} {
+        allow get: if isSignedIn() && isValidId(storeId) && isValidId(memberId) && (isStoreMember(storeId) || isAdmin());
+        allow list: if isSignedIn() && resource.data.storeId == storeId && (isStoreMember(storeId) || isAdmin());
+        allow create: if isVerified() && isValidId(storeId) && isValidId(memberId)
+          && isValidMember(incoming(), storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && storeExists(storeId)
+          && incoming().ownerId == storeDoc(storeId).data.ownerId
+          && (isStoreMember(storeId) || isAdmin());
+        allow update: if isVerified() && isValidId(storeId) && isValidId(memberId)
+          && isValidMember(incoming(), storeId)
+          && incoming().storeId == existing().storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (isStoreManagerOrOwner(storeId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'memberCode', 'name', 'tier', 'points', 'totalSpent', 'transactionCount', 'updatedAt'
+            ])) ||
+            (isStoreActiveStaff(storeId)
+              && incoming().totalSpent >= existing().totalSpent
+              && incoming().transactionCount >= existing().transactionCount
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'tier', 'points', 'totalSpent', 'transactionCount', 'updatedAt'
+              ]))
+          );
+        allow delete: if isVerified() && isValidId(storeId) && isValidId(memberId)
+          && (isStoreOwner(storeId) || isAdmin());
+
+        // Isolated PII Contact Subcollection (Owner / Admin ONLY)
+        match /private/{docId} {
+          allow get: if isSignedIn() && isValidId(storeId) && isValidId(memberId) && docId == 'contact'
+            && (isStoreOwner(storeId) || isAdmin());
+          allow list: if false;
+          allow create: if isVerified() && isValidId(storeId) && isValidId(memberId) && docId == 'contact'
+            && isValidMemberContact(incoming(), storeId)
+            && incoming().updatedAt == request.time
+            && existsAfter(/databases/$(database)/documents/stores/$(storeId)/members/$(memberId))
+            && storeExists(storeId)
+            && incoming().ownerId == storeDoc(storeId).data.ownerId
+            && (isStoreOwner(storeId) || isAdmin());
+          allow update: if isVerified() && isValidId(storeId) && isValidId(memberId) && docId == 'contact'
+            && isValidMemberContact(incoming(), storeId)
+            && incoming().storeId == existing().storeId
+            && incoming().ownerId == existing().ownerId
+            && incoming().updatedAt == request.time
+            && (
+              isAdmin() ||
+              (isStoreOwner(storeId) && incoming().diff(existing()).affectedKeys().hasOnly([
+                'phone', 'email', 'address', 'notes', 'updatedAt'
+              ]))
+            );
+          allow delete: if isVerified() && isValidId(storeId) && isValidId(memberId) && docId == 'contact'
+            && (isStoreOwner(storeId) || isAdmin());
+        }
+      }
+
+      // Sales Transactions (Financial Ledger with Terminal State Lock & Referential Integrity)
+      match /transactions/{transactionId} {
+        allow get: if isSignedIn() && isValidId(storeId) && isValidId(transactionId) && (isStoreMember(storeId) || isAdmin());
+        allow list: if isSignedIn() && resource.data.storeId == storeId && (isStoreMember(storeId) || isAdmin());
+        allow create: if isVerified() && isValidId(storeId) && isValidId(transactionId)
+          && isValidTransaction(incoming(), storeId)
+          && incoming().cashierId == request.auth.uid
+          && incoming().status == 'completed'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && storeExists(storeId)
+          && incoming().ownerId == storeDoc(storeId).data.ownerId
+          && (incoming().memberId == '' || exists(/databases/$(database)/documents/stores/$(storeId)/members/$(incoming().memberId)))
+          && (isStoreMember(storeId) || isAdmin());
+        allow update: if isVerified() && isValidId(storeId) && isValidId(transactionId)
+          && isValidTransaction(incoming(), storeId)
+          && incoming().storeId == existing().storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().invoiceNumber == existing().invoiceNumber
+          && incoming().cashierId == existing().cashierId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (isStoreManagerOrOwner(storeId)
+              && existing().status == 'completed'
+              && incoming().status == 'voided'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt']))
+          );
+        allow delete: if false;
+
+        // Transaction Line Items (Atomicity guaranteed via existsAfter on parent transaction)
+        match /items/{itemId} {
+          allow get: if isSignedIn() && isValidId(storeId) && isValidId(transactionId) && isValidId(itemId)
+            && (isStoreMember(storeId) || isAdmin());
+          allow list: if isSignedIn() && resource.data.transactionId == transactionId
+            && (isStoreMember(storeId) || isAdmin());
+          allow create: if isVerified() && isValidId(storeId) && isValidId(transactionId) && isValidId(itemId)
+            && isValidTransactionItem(incoming(), storeId, transactionId)
+            && incoming().createdAt == request.time
+            && existsAfter(/databases/$(database)/documents/stores/$(storeId)/transactions/$(transactionId))
+            && exists(/databases/$(database)/documents/stores/$(storeId)/products/$(incoming().productId))
+            && storeExists(storeId)
+            && incoming().ownerId == storeDoc(storeId).data.ownerId
+            && (isStoreMember(storeId) || isAdmin());
+          allow update, delete: if false;
+        }
+      }
+
+      // Stock Movement Audit Logs (Append-only ledger)
+      match /stockLogs/{logId} {
+        allow get: if isSignedIn() && isValidId(storeId) && isValidId(logId) && (isStoreMember(storeId) || isAdmin());
+        allow list: if isSignedIn() && resource.data.storeId == storeId && (isStoreMember(storeId) || isAdmin());
+        allow create: if isVerified() && isValidId(storeId) && isValidId(logId)
+          && isValidStockLog(incoming(), storeId)
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/stores/$(storeId)/products/$(incoming().productId))
+          && storeExists(storeId)
+          && incoming().ownerId == storeDoc(storeId).data.ownerId
+          && (
+            isAdmin() ||
+            isStoreManagerOrOwner(storeId) ||
+            (isStoreActiveStaff(storeId) && incoming().type == 'sale')
+          );
+        allow update, delete: if false;
+      }
+    }
+  }
+}

@@ -1,0 +1,703 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Global platform administrator registry document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Non-PII user profile linking an authenticated user to their default store.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "defaultStoreId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "defaultStoreId", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document for user contact details.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "Store": {
+      "title": "Store",
+      "description": "Store configuration, tax settings, receipt footer, and automatic member tier thresholds.",
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "taxRate": {
+          "type": "number"
+        },
+        "receiptFooter": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "silverThreshold": {
+          "type": "number"
+        },
+        "goldThreshold": {
+          "type": "number"
+        },
+        "platinumThreshold": {
+          "type": "number"
+        },
+        "pointsPerAmount": {
+          "type": "number"
+        },
+        "seededDemo": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "storeId",
+        "ownerId",
+        "name",
+        "address",
+        "phone",
+        "taxRate",
+        "receiptFooter",
+        "silverThreshold",
+        "goldThreshold",
+        "platinumThreshold",
+        "pointsPerAmount",
+        "seededDemo",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StaffMember": {
+      "title": "StaffMember",
+      "description": "Store RBAC membership record without PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "storeId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "manager", "cashier"]
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "storeId", "ownerId", "displayName", "role", "active", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Inventory item with multi-tier pricing, wholesale quantity trigger, and real-time stock.",
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sku": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-\\.]+$"
+        },
+        "barcode": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "costPrice": {
+          "type": "number"
+        },
+        "priceRetail": {
+          "type": "number"
+        },
+        "priceMember": {
+          "type": "number"
+        },
+        "priceGold": {
+          "type": "number"
+        },
+        "priceWholesale": {
+          "type": "number"
+        },
+        "wholesaleMinQty": {
+          "type": "number"
+        },
+        "stock": {
+          "type": "number"
+        },
+        "minStock": {
+          "type": "number"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "storeId",
+        "ownerId",
+        "sku",
+        "barcode",
+        "name",
+        "category",
+        "unit",
+        "costPrice",
+        "priceRetail",
+        "priceMember",
+        "priceGold",
+        "priceWholesale",
+        "wholesaleMinQty",
+        "stock",
+        "minStock",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Member": {
+      "title": "Member",
+      "description": "Customer loyalty profile without PII (contact details isolated in private subcollection).",
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberCode": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["regular", "silver", "gold", "platinum"]
+        },
+        "points": {
+          "type": "number"
+        },
+        "totalSpent": {
+          "type": "number"
+        },
+        "transactionCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "storeId",
+        "ownerId",
+        "memberCode",
+        "name",
+        "tier",
+        "points",
+        "totalSpent",
+        "transactionCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MemberContact": {
+      "title": "MemberContact",
+      "description": "Isolated PII contact document for a loyalty member.",
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["storeId", "ownerId", "phone", "email", "address", "notes", "updatedAt"]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Completed or voided POS sales transaction header.",
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "invoiceNumber": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cashierId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cashierName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "memberId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "memberName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "memberTier": {
+          "type": "string",
+          "enum": ["walkin", "regular", "silver", "gold", "platinum"]
+        },
+        "priceMode": {
+          "type": "string",
+          "enum": ["auto", "retail", "member", "gold", "wholesale"]
+        },
+        "itemCount": {
+          "type": "number"
+        },
+        "itemsSummary": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "subtotal": {
+          "type": "number"
+        },
+        "discountAmount": {
+          "type": "number"
+        },
+        "taxRate": {
+          "type": "number"
+        },
+        "taxAmount": {
+          "type": "number"
+        },
+        "grandTotal": {
+          "type": "number"
+        },
+        "totalCost": {
+          "type": "number"
+        },
+        "grossProfit": {
+          "type": "number"
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["cash", "qris", "transfer", "card"]
+        },
+        "amountPaid": {
+          "type": "number"
+        },
+        "changeAmount": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["completed", "voided"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "storeId",
+        "ownerId",
+        "invoiceNumber",
+        "cashierId",
+        "cashierName",
+        "memberId",
+        "memberName",
+        "memberTier",
+        "priceMode",
+        "itemCount",
+        "itemsSummary",
+        "subtotal",
+        "discountAmount",
+        "taxRate",
+        "taxAmount",
+        "grandTotal",
+        "totalCost",
+        "grossProfit",
+        "paymentMethod",
+        "amountPaid",
+        "changeAmount",
+        "status",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TransactionItem": {
+      "title": "TransactionItem",
+      "description": "Line item stored as a subcollection document under a Transaction.",
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "transactionId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "productId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sku": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "productName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "qty": {
+          "type": "number"
+        },
+        "unitPrice": {
+          "type": "number"
+        },
+        "costPrice": {
+          "type": "number"
+        },
+        "appliedTier": {
+          "type": "string",
+          "enum": ["retail", "member", "gold", "wholesale"]
+        },
+        "lineTotal": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "storeId",
+        "ownerId",
+        "transactionId",
+        "productId",
+        "sku",
+        "productName",
+        "unit",
+        "qty",
+        "unitPrice",
+        "costPrice",
+        "appliedTier",
+        "lineTotal",
+        "createdAt"
+      ]
+    },
+    "StockLog": {
+      "title": "StockLog",
+      "description": "Immutable stock movement audit entry.",
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "productId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "productName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "type": {
+          "type": "string",
+          "enum": ["sale", "restock", "adjustment", "void_return"]
+        },
+        "quantityChange": {
+          "type": "number"
+        },
+        "stockBefore": {
+          "type": "number"
+        },
+        "stockAfter": {
+          "type": "number"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "referenceId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "actorId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "storeId",
+        "ownerId",
+        "productId",
+        "productName",
+        "type",
+        "quantityChange",
+        "stockBefore",
+        "stockAfter",
+        "reason",
+        "referenceId",
+        "actorId",
+        "actorName",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Platform admin registry."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User workspace metadata without PII."
+    },
+    "/users/{uid}/private/info": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "User isolated PII contact information."
+    },
+    "/stores/{storeId}": {
+      "schema": { "$ref": "#/entities/Store" },
+      "description": "POS store workspace configuration."
+    },
+    "/stores/{storeId}/staff/{staffUid}": {
+      "schema": { "$ref": "#/entities/StaffMember" },
+      "description": "Store RBAC staff membership and role."
+    },
+    "/stores/{storeId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Store product catalog with multi-pricing and real-time stock."
+    },
+    "/stores/{storeId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/Member" },
+      "description": "Store loyalty members without PII."
+    },
+    "/stores/{storeId}/members/{memberId}/private/contact": {
+      "schema": { "$ref": "#/entities/MemberContact" },
+      "description": "Owner-only isolated PII for loyalty members."
+    },
+    "/stores/{storeId}/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Sales transaction ledger headers."
+    },
+    "/stores/{storeId}/transactions/{transactionId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/TransactionItem" },
+      "description": "Line items belonging to a sales transaction."
+    },
+    "/stores/{storeId}/stockLogs/{logId}": {
+      "schema": { "$ref": "#/entities/StockLog" },
+      "description": "Immutable real-time stock movement audit logs."
+    }
+  }
+}

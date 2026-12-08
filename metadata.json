@@ -1,0 +1,8 @@
+{
+  "name": "KasirNusa — Sistem Kasir & Inventori Profesional",
+  "description": "Aplikasi kasir web profesional dengan login multi-peran, multi-harga & level member otomatis, manajemen stok real-time, serta pelaporan penjualan dan laba otomatis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
