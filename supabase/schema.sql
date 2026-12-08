@@ -715,141 +715,169 @@ as $$
   );
 $$;
 
+drop policy if exists "store_member_access" on public.stores;
 create policy "store_member_access" on public.stores
   for all to authenticated
   using (owner_auth_id is null or owner_auth_id = auth.uid() or public.is_active_store_user(id))
   with check (owner_auth_id = auth.uid() or public.is_active_store_user(id));
 
+drop policy if exists "store_state_member_access" on public.store_states;
 create policy "store_state_member_access" on public.store_states
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "branches_member_access" on public.branches;
 create policy "branches_member_access" on public.branches
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "categories_member_access" on public.categories;
 create policy "categories_member_access" on public.categories
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "units_member_access" on public.units;
 create policy "units_member_access" on public.units
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "distributors_member_access" on public.distributors;
 create policy "distributors_member_access" on public.distributors
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "products_member_access" on public.products;
 create policy "products_member_access" on public.products
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "members_member_access" on public.members;
 create policy "members_member_access" on public.members
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "shifts_member_access" on public.cashier_shifts;
 create policy "shifts_member_access" on public.cashier_shifts
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "cash_movements_member_access" on public.cash_movements;
 create policy "cash_movements_member_access" on public.cash_movements
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "transactions_member_access" on public.transactions;
 create policy "transactions_member_access" on public.transactions
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "purchases_member_access" on public.purchases;
 create policy "purchases_member_access" on public.purchases
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "opnames_member_access" on public.stock_opnames;
 create policy "opnames_member_access" on public.stock_opnames
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "stock_logs_member_access" on public.stock_logs;
 create policy "stock_logs_member_access" on public.stock_logs
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "sales_returns_member_access" on public.sales_returns;
 create policy "sales_returns_member_access" on public.sales_returns
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "distributor_returns_member_access" on public.distributor_returns;
 create policy "distributor_returns_member_access" on public.distributor_returns
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "bundles_member_access" on public.bundles;
 create policy "bundles_member_access" on public.bundles
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "audit_logs_member_access" on public.audit_logs;
 create policy "audit_logs_member_access" on public.audit_logs
   for all to authenticated
   using (public.is_active_store_user(store_id))
   with check (public.is_active_store_user(store_id));
 
+drop policy if exists "app_users_member_access" on public.app_users;
 create policy "app_users_member_access" on public.app_users
   for all to authenticated
   using (auth_user_id = auth.uid() or public.is_active_store_user(store_id))
   with check (auth_user_id = auth.uid() or public.is_active_store_user(store_id));
 
+drop policy if exists "product_branch_stocks_access" on public.product_branch_stocks;
 create policy "product_branch_stocks_access" on public.product_branch_stocks
   for all to authenticated
   using (exists (select 1 from public.products p where p.id = product_id and public.is_active_store_user(p.store_id)))
   with check (exists (select 1 from public.products p where p.id = product_id and public.is_active_store_user(p.store_id)));
 
+drop policy if exists "transaction_items_access" on public.transaction_items;
 create policy "transaction_items_access" on public.transaction_items
   for all to authenticated
   using (exists (select 1 from public.transactions t where t.id = transaction_id and public.is_active_store_user(t.store_id)))
   with check (exists (select 1 from public.transactions t where t.id = transaction_id and public.is_active_store_user(t.store_id)));
 
+drop policy if exists "receivable_payments_access" on public.receivable_payments;
 create policy "receivable_payments_access" on public.receivable_payments
   for all to authenticated
   using (exists (select 1 from public.transactions t where t.id = transaction_id and public.is_active_store_user(t.store_id)))
   with check (exists (select 1 from public.transactions t where t.id = transaction_id and public.is_active_store_user(t.store_id)));
 
+drop policy if exists "purchase_items_access" on public.purchase_items;
 create policy "purchase_items_access" on public.purchase_items
   for all to authenticated
   using (exists (select 1 from public.purchases p where p.id = purchase_id and public.is_active_store_user(p.store_id)))
   with check (exists (select 1 from public.purchases p where p.id = purchase_id and public.is_active_store_user(p.store_id)));
 
+drop policy if exists "stock_opname_items_access" on public.stock_opname_items;
 create policy "stock_opname_items_access" on public.stock_opname_items
   for all to authenticated
   using (exists (select 1 from public.stock_opnames o where o.id = opname_id and public.is_active_store_user(o.store_id)))
   with check (exists (select 1 from public.stock_opnames o where o.id = opname_id and public.is_active_store_user(o.store_id)));
 
+drop policy if exists "sales_return_items_access" on public.sales_return_items;
 create policy "sales_return_items_access" on public.sales_return_items
   for all to authenticated
   using (exists (select 1 from public.sales_returns r where r.id = sales_return_id and public.is_active_store_user(r.store_id)))
   with check (exists (select 1 from public.sales_returns r where r.id = sales_return_id and public.is_active_store_user(r.store_id)));
 
+drop policy if exists "sales_exchange_items_access" on public.sales_exchange_items;
 create policy "sales_exchange_items_access" on public.sales_exchange_items
   for all to authenticated
   using (exists (select 1 from public.sales_returns r where r.id = sales_return_id and public.is_active_store_user(r.store_id)))
   with check (exists (select 1 from public.sales_returns r where r.id = sales_return_id and public.is_active_store_user(r.store_id)));
 
+drop policy if exists "distributor_return_items_access" on public.distributor_return_items;
 create policy "distributor_return_items_access" on public.distributor_return_items
   for all to authenticated
   using (exists (select 1 from public.distributor_returns r where r.id = distributor_return_id and public.is_active_store_user(r.store_id)))
   with check (exists (select 1 from public.distributor_returns r where r.id = distributor_return_id and public.is_active_store_user(r.store_id)));
 
+drop policy if exists "bundle_items_access" on public.bundle_items;
 create policy "bundle_items_access" on public.bundle_items
   for all to authenticated
   using (exists (select 1 from public.bundles b where b.id = bundle_id and public.is_active_store_user(b.store_id)))
@@ -876,18 +904,276 @@ values (
 )
 on conflict (id) do nothing;
 
+drop policy if exists "kasirnusa_files_read" on storage.objects;
 create policy "kasirnusa_files_read" on storage.objects
   for select to authenticated
   using (bucket_id = 'kasirnusa-files' and public.is_active_store_user('kasirnusa_main'));
 
+drop policy if exists "kasirnusa_files_insert" on storage.objects;
 create policy "kasirnusa_files_insert" on storage.objects
   for insert to authenticated
   with check (bucket_id = 'kasirnusa-files' and public.is_active_store_user('kasirnusa_main'));
 
+drop policy if exists "kasirnusa_files_update" on storage.objects;
 create policy "kasirnusa_files_update" on storage.objects
   for update to authenticated
   using (bucket_id = 'kasirnusa-files' and public.is_active_store_user('kasirnusa_main'));
 
+drop policy if exists "kasirnusa_files_delete" on storage.objects;
 create policy "kasirnusa_files_delete" on storage.objects
   for delete to authenticated
   using (bucket_id = 'kasirnusa-files' and public.is_active_store_user('kasirnusa_main'));
+
+-- ============================================================================
+-- 17. FUNGSI RPC POSTGRESQL UNTUK FRONTEND STATIS (VERCEL TANPA EXPRESS)
+-- Mengamankan status toko, login staf/kasir (bcrypt pgcrypto), dan sesi staf
+-- tanpa mengekspos password_hash ke browser.
+-- ============================================================================
+create table if not exists public.staff_sessions (
+  token text primary key,
+  store_id text not null references public.stores(id) on delete cascade default 'kasirnusa_main',
+  user_id text not null references public.app_users(id) on delete cascade,
+  expires_at timestamptz not null,
+  created_at timestamptz not null default now()
+);
+
+alter table public.staff_sessions enable row level security;
+
+-- 17.1 Cek status publik toko (apakah sudah ada pemilik terdaftar + nama toko)
+create or replace function public.kasirnusa_get_store_status()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_store_name text;
+  v_user_count integer;
+begin
+  select s.name into v_store_name
+  from public.stores s
+  where s.id = 'kasirnusa_main'
+  limit 1;
+
+  select count(*) into v_user_count
+  from public.app_users u
+  where u.store_id = 'kasirnusa_main' and u.active = true;
+
+  return jsonb_build_object(
+    'needsSetup', (coalesce(v_user_count, 0) = 0),
+    'storeName', coalesce(v_store_name, 'Toko Buku & ATK KasirNusa')
+  );
+end;
+$$;
+
+grant execute on function public.kasirnusa_get_store_status() to anon, authenticated;
+
+-- 17.2 Set password staf secara aman di database (bcrypt pgcrypto)
+create or replace function public.kasirnusa_set_user_password(
+  p_user_id text,
+  p_password text,
+  p_staff_token text default null
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_allowed boolean := false;
+begin
+  if p_password is null or length(p_password) < 6 or length(p_password) > 128 then
+    raise exception 'Kata sandi minimal 6 karakter.';
+  end if;
+
+  -- Cek hak akses: pengguna Supabase Auth aktif (owner/manager) ATAU sesi staf owner/manager
+  if auth.uid() is not null then
+    select exists (
+      select 1 from public.stores s
+      where s.id = 'kasirnusa_main' and s.owner_auth_id = auth.uid()
+    ) or exists (
+      select 1 from public.app_users u
+      where u.store_id = 'kasirnusa_main'
+        and u.auth_user_id = auth.uid()
+        and u.active = true
+        and u.role in ('owner', 'manager')
+    ) into v_allowed;
+  elsif p_staff_token is not null and length(trim(p_staff_token)) > 0 then
+    select exists (
+      select 1
+      from public.staff_sessions ss
+      join public.app_users u on u.id = ss.user_id
+      where ss.token = p_staff_token
+        and ss.expires_at > now()
+        and u.active = true
+        and u.role in ('owner', 'manager')
+    ) into v_allowed;
+  end if;
+
+  if not v_allowed then
+    raise exception 'Anda tidak memiliki hak akses untuk mengubah kata sandi pengguna.';
+  end if;
+
+  update public.app_users
+  set password_hash = crypt(p_password, gen_salt('bf', 10)),
+      updated_at = now()
+  where id = p_user_id and store_id = 'kasirnusa_main';
+
+  return true;
+end;
+$$;
+
+grant execute on function public.kasirnusa_set_user_password(text, text, text) to anon, authenticated;
+
+-- 17.3 Login Staf / Kasir via Username & Kata Sandi (memverifikasi hash bcrypt di Postgres)
+create or replace function public.kasirnusa_staff_login(
+  p_username text,
+  p_password text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_user public.app_users%rowtype;
+  v_token text;
+begin
+  select * into v_user
+  from public.app_users
+  where store_id = 'kasirnusa_main'
+    and lower(username) = lower(trim(coalesce(p_username, '')))
+  limit 1;
+
+  if not found or v_user.password_hash is null or v_user.password_hash = '' then
+    raise exception 'Username atau kata sandi tidak valid.';
+  end if;
+
+  if not v_user.active then
+    raise exception 'Akun Anda sedang dinonaktifkan oleh Pemilik Toko.';
+  end if;
+
+  if crypt(coalesce(p_password, ''), v_user.password_hash) <> v_user.password_hash then
+    raise exception 'Username atau kata sandi tidak valid.';
+  end if;
+
+  -- Bersihkan sesi kedaluwarsa & buat token sesi staf baru (berlaku 12 jam)
+  delete from public.staff_sessions where expires_at <= now();
+  v_token := encode(gen_random_bytes(32), 'hex');
+
+  insert into public.staff_sessions (token, store_id, user_id, expires_at)
+  values (v_token, 'kasirnusa_main', v_user.id, now() + interval '12 hours');
+
+  return jsonb_build_object(
+    'token', v_token,
+    'userId', v_user.id,
+    'username', v_user.username,
+    'displayName', v_user.display_name,
+    'role', v_user.role,
+    'branchId', coalesce(v_user.branch_id, ''),
+    'branchName', coalesce(v_user.branch_name, 'Semua Cabang')
+  );
+end;
+$$;
+
+grant execute on function public.kasirnusa_staff_login(text, text) to anon, authenticated;
+
+-- 17.4 Logout Staf (hapus token sesi)
+create or replace function public.kasirnusa_staff_logout(p_token text)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+begin
+  delete from public.staff_sessions where token = p_token;
+  return true;
+end;
+$$;
+
+grant execute on function public.kasirnusa_staff_logout(text) to anon, authenticated;
+
+-- 17.5 Muat State Toko untuk Sesi Staf Terverifikasi
+create or replace function public.kasirnusa_staff_load_state(p_token text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_user_id text;
+  v_payload jsonb;
+begin
+  select ss.user_id into v_user_id
+  from public.staff_sessions ss
+  join public.app_users u on u.id = ss.user_id
+  where ss.token = p_token
+    and ss.expires_at > now()
+    and u.active = true
+  limit 1;
+
+  if v_user_id is null then
+    raise exception 'Sesi staf telah berakhir. Silakan login kembali.';
+  end if;
+
+  select st.payload into v_payload
+  from public.store_states st
+  where st.id = 'kasirnusa_main'
+  limit 1;
+
+  return jsonb_build_object(
+    'userId', v_user_id,
+    'payload', v_payload
+  );
+end;
+$$;
+
+grant execute on function public.kasirnusa_staff_load_state(text) to anon, authenticated;
+
+-- 17.6 Simpan State Toko untuk Sesi Staf Terverifikasi
+create or replace function public.kasirnusa_staff_save_state(
+  p_token text,
+  p_payload jsonb
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_user_id text;
+  v_store_name text;
+begin
+  select ss.user_id into v_user_id
+  from public.staff_sessions ss
+  join public.app_users u on u.id = ss.user_id
+  where ss.token = p_token
+    and ss.expires_at > now()
+    and u.active = true
+  limit 1;
+
+  if v_user_id is null then
+    raise exception 'Sesi staf telah berakhir. Silakan login kembali.';
+  end if;
+
+  v_store_name := coalesce(p_payload->'store'->>'name', 'Toko Buku & ATK KasirNusa');
+
+  update public.stores
+  set name = v_store_name,
+      address = coalesce(p_payload->'store'->>'address', address),
+      phone = coalesce(p_payload->'store'->>'phone', phone),
+      updated_at = now()
+  where id = 'kasirnusa_main';
+
+  insert into public.store_states (id, store_id, payload, updated_at)
+  values ('kasirnusa_main', 'kasirnusa_main', p_payload, now())
+  on conflict (id) do update
+  set payload = excluded.payload,
+      updated_at = now();
+
+  return true;
+end;
+$$;
+
+grant execute on function public.kasirnusa_staff_save_state(text, jsonb) to anon, authenticated;
+

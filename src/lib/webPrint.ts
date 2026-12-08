@@ -9,7 +9,6 @@ import {
   StoreConfig,
   TransactionRecord,
 } from '../types/pos';
-import { getSessionToken } from './apiClient';
 import { formatDateTime, formatNumber, formatRupiah } from './pricing';
 
 export interface WebPrintResult {
@@ -23,6 +22,7 @@ const PRINT_ROOT_ID = 'kasirnusa-print-root';
 const PRINT_STYLE_ID = 'kasirnusa-print-style';
 
 let activePrintTabBlobUrl: string | null = null;
+let activePdfTabBlobUrl: string | null = null;
 
 export function isRunningInIframe(): boolean {
   if (typeof window === 'undefined') return false;
@@ -49,45 +49,43 @@ function cleanupPrintDom() {
   if (existingStyle) existingStyle.remove();
 }
 
-/**
- * Synchronously submits a POST form to a new unsandboxed browser tab (_blank)
- * without using window.open(), preserving user gesture activation so Chrome/Edge
- * immediately opens the real HTTP document and triggers window.print() automatically.
- */
-function submitServerPrintForm(action: string, fields: Record<string, string>): boolean {
-  if (typeof document === 'undefined') return false;
+function openBlobUrlInNewTab(blobUrl: string): boolean {
+  if (typeof document === 'undefined' || !blobUrl) return false;
   try {
-    const form = document.createElement('form');
-    form.method = 'POST';
-    form.action = action;
-    form.target = '_blank';
-    form.style.display = 'none';
-
-    for (const [name, value] of Object.entries(fields)) {
-      const input = document.createElement('input');
-      input.type = 'hidden';
-      input.name = name;
-      input.value = value;
-      form.appendChild(input);
-    }
-
-    document.body.appendChild(form);
-    form.submit();
-    window.setTimeout(() => form.remove(), 500);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    window.setTimeout(() => link.remove(), 250);
     return true;
   } catch {
     return false;
   }
 }
 
-export function printPdfViaServerTab(pdfBase64: string, filename: string): boolean {
-  const token = getSessionToken();
-  if (!token || !pdfBase64) return false;
-  return submitServerPrintForm('/api/print/pdf', {
-    token,
-    filename,
-    pdfBase64,
-  });
+export function printPdfViaServerTab(pdfBase64: string, _filename: string): boolean {
+  if (typeof window === 'undefined' || !pdfBase64) return false;
+  try {
+    const cleanBase64 = pdfBase64.includes(',') ? pdfBase64.split(',').pop() || '' : pdfBase64;
+    const binary = window.atob(cleanBase64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    if (activePdfTabBlobUrl) {
+      URL.revokeObjectURL(activePdfTabBlobUrl);
+      activePdfTabBlobUrl = null;
+    }
+    const blob = new Blob([bytes], { type: 'application/pdf' });
+    const blobUrl = URL.createObjectURL(blob);
+    activePdfTabBlobUrl = blobUrl;
+    return openBlobUrlInNewTab(blobUrl);
+  } catch {
+    return false;
+  }
 }
 
 function buildStandalonePrintHtml(params: {
@@ -182,14 +180,20 @@ function buildStandalonePrintHtml(params: {
   <div class="print-stage">
     <div class="print-surface">${bodyHtml}</div>
   </div>
+  <script>
+    window.addEventListener('load', function () {
+      window.setTimeout(function () {
+        try { window.print(); } catch (e) {}
+      }, 260);
+    });
+  </script>
 </body>
 </html>`;
 }
 
 /**
- * Unified direct browser Web Print engine.
- * - Inside an iframe (like AI Studio preview): synchronously submits a server-rendered HTTP print page
- *   in an unsandboxed new tab (/api/print/render) which auto-triggers the native Print Dialog in 1 click!
+ * Pure client-side Web Print engine (works 100% statically on Vercel without any backend).
+ * - Inside a sandboxed iframe: opens the standalone print-ready Blob page in a new top-level tab.
  * - In a normal top-level browser tab: mounts an isolated print root directly under document.body and
  *   invokes window.print() in-place without leaving the app.
  */
@@ -222,19 +226,10 @@ export async function printHtmlDocument(params: {
     return { opened: false, openedInNewTab: false, blockedBySandbox: true, printTabUrl };
   }
 
-  // When running inside a sandboxed preview iframe, bypass iframe print restriction
-  // by opening our authenticated server-rendered print page synchronously in a fresh top-level tab.
-  const token = getSessionToken();
-  if (isRunningInIframe() && token) {
-    const submitted = submitServerPrintForm('/api/print/render', {
-      token,
-      title,
-      pageSizeCss,
-      widthCss,
-      bodyHtml,
-      extraCss,
-    });
-    if (submitted) {
+  // When running inside a sandboxed preview iframe, open the print-ready Blob page in a new tab.
+  if (isRunningInIframe()) {
+    const opened = openBlobUrlInNewTab(printTabUrl);
+    if (opened) {
       return {
         opened: true,
         openedInNewTab: true,

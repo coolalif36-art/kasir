@@ -1,64 +1,49 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
+declare const __KASIRNUSA_SUPABASE_URL__: string;
+declare const __KASIRNUSA_SUPABASE_ANON_KEY__: string;
+
+export const SUPABASE_STORE_ID = 'kasirnusa_main';
+export const SUPABASE_STORAGE_BUCKET = 'kasirnusa-files';
+
 let cachedClient: SupabaseClient | null = null;
-let initPromise: Promise<SupabaseClient | null> | null = null;
-let supabaseConfiguredFlag = false;
 
-export interface PublicSupabaseConfig {
-  enabled: boolean;
-  url: string;
-  anonKey: string;
-}
+function readPublicSupabaseEnv(): { url: string; anonKey: string } {
+  const url = (
+    import.meta.env.VITE_SUPABASE_URL ||
+    (typeof __KASIRNUSA_SUPABASE_URL__ !== 'undefined' ? __KASIRNUSA_SUPABASE_URL__ : '') ||
+    ''
+  ).trim();
 
-export async function getSupabaseClient(): Promise<SupabaseClient | null> {
-  if (cachedClient) return cachedClient;
-  if (initPromise) return initPromise;
+  const anonKey = (
+    import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    (typeof __KASIRNUSA_SUPABASE_ANON_KEY__ !== 'undefined' ? __KASIRNUSA_SUPABASE_ANON_KEY__ : '') ||
+    ''
+  ).trim();
 
-  initPromise = (async () => {
-    const buildUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
-    const buildAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
-
-    let url = buildUrl;
-    let anonKey = buildAnonKey;
-
-    if (!url || !anonKey) {
-      try {
-        const res = await fetch('/api/auth/config');
-        if (res.ok) {
-          const cfg = (await res.json()) as Partial<PublicSupabaseConfig>;
-          if (cfg.enabled && cfg.url && cfg.anonKey) {
-            url = cfg.url.trim();
-            anonKey = cfg.anonKey.trim();
-          }
-        }
-      } catch {
-        // Fallback silently when server config cannot be reached
-      }
-    }
-
-    if (!url || !anonKey) {
-      supabaseConfiguredFlag = false;
-      return null;
-    }
-
-    supabaseConfiguredFlag = true;
-    cachedClient = createClient(url, anonKey, {
-      auth: {
-        persistSession: true,
-        autoRefreshToken: true,
-        detectSessionInUrl: false,
-      },
-    });
-    return cachedClient;
-  })();
-
-  const result = await initPromise;
-  if (!result) {
-    initPromise = null;
-  }
-  return result;
+  return { url, anonKey };
 }
 
 export function isSupabaseClientConfigured(): boolean {
-  return supabaseConfiguredFlag;
+  const { url, anonKey } = readPublicSupabaseEnv();
+  return Boolean(url && anonKey);
+}
+
+export function getSupabaseClientSync(): SupabaseClient | null {
+  if (cachedClient) return cachedClient;
+  const { url, anonKey } = readPublicSupabaseEnv();
+  if (!url || !anonKey) return null;
+
+  cachedClient = createClient(url, anonKey, {
+    auth: {
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: true,
+    },
+  });
+  return cachedClient;
+}
+
+export async function getSupabaseClient(): Promise<SupabaseClient | null> {
+  return getSupabaseClientSync();
 }

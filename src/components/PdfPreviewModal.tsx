@@ -63,7 +63,7 @@ export const PdfPreviewModal: React.FC = () => {
     setPrintFeedback(null);
     setPrinting(true);
     try {
-      // 1. Receipts & Labels use crisp HTML 1:1 mm print (auto-escapes iframe via /api/print/render)
+      // 1. Receipts & Labels use crisp HTML 1:1 mm print directly in browser (or Blob tab inside iframe)
       if (payload.customPrintHandler) {
         const res = await payload.customPrintHandler();
         if (res?.openedInNewTab) {
@@ -80,19 +80,19 @@ export const PdfPreviewModal: React.FC = () => {
         return;
       }
 
-      // 2. Pure PDF reports inside an iframe: open real HTTP autoPrint PDF in a fresh unsandboxed tab in 1 click
+      // 2. Pure PDF reports inside an iframe: open client-side PDF Blob in a fresh tab in 1 click
       if (isRunningInIframe()) {
         const opened = printPdfViaServerTab(payload.autoPrintBase64, payload.filename);
         if (opened) {
           setPrintFeedback({
             isInfo: true,
-            text: 'Dokumen PDF dibuka di tab baru dengan perintah cetak otomatis.',
+            text: 'Dokumen PDF dibuka di tab baru untuk dicetak.',
           });
           return;
         }
       }
 
-      // 3. Normal top-level tab: try direct PDF iframe print first, fall back to server PDF tab
+      // 3. Normal top-level tab: try direct PDF iframe print first, fall back to opening PDF Blob in new tab
       const win = iframeRef.current?.contentWindow;
       if (win) {
         let beforePrint = false;
