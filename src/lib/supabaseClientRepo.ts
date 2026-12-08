@@ -72,7 +72,7 @@ export async function fetchStoreStatusFromSupabase(): Promise<{
     const storeName =
       typeof (local?.store as { name?: unknown } | undefined)?.name === 'string'
         ? (local!.store as { name: string }).name
-        : 'Toko Buku & ATK KasirNusa';
+        : '';
     return {
       needsSetup: users.length === 0,
       storeName,
@@ -86,17 +86,17 @@ export async function fetchStoreStatusFromSupabase(): Promise<{
       const obj = data as { needsSetup?: boolean; storeName?: string };
       return {
         needsSetup: Boolean(obj.needsSetup),
-        storeName: obj.storeName || 'Toko Buku & ATK KasirNusa',
+        storeName: (obj.storeName || '').trim(),
         supabaseEnabled: true,
       };
     }
   } catch {
-    // If RPC hasn't been executed in SQL Editor yet, still keep Supabase Auth tabs available
+    // If RPC hasn't been executed in SQL Editor yet, still keep login available
   }
 
   return {
     needsSetup: false,
-    storeName: 'Toko Buku & ATK KasirNusa',
+    storeName: '',
     supabaseEnabled: true,
   };
 }

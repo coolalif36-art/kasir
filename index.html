@@ -3,12 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>KasirNusa — Sistem Kasir Toko Buku &amp; ATK Modern</title>
+    <title>Sistem Kasir Toko Buku &amp; ATK</title>
+    <script>
+      try {
+        var cachedTitle = localStorage.getItem('pos_store_title_cache');
+        if (cachedTitle) document.title = cachedTitle;
+      } catch (e) {}
+    </script>
     <meta
       name="description"
       content="Aplikasi kasir web modern khusus Toko Buku &amp; ATK dengan scan ISBN, multi-satuan pak/lusin/rim, harga pelajar &amp; instansi, printer Bluetooth, dan laporan PDF otomatis."
     />
-    <meta property="og:title" content="KasirNusa — Sistem Kasir Toko Buku &amp; ATK Modern" />
+    <meta property="og:title" content="Sistem Kasir Toko Buku &amp; ATK" />
     <meta
       property="og:description"
       content="Aplikasi kasir web modern khusus Toko Buku &amp; ATK dengan scan ISBN, multi-satuan pak/lusin/rim, harga pelajar &amp; instansi, printer Bluetooth, dan laporan PDF otomatis."

@@ -40,10 +40,14 @@ import {
 } from './types/pos';
 import {
   fetchWorkspaceState,
+  getActiveAuthMode,
+  getCachedStoreName,
   loginWithSupabaseToken,
+  restoreSavedSession,
   seedDemoStore,
   setSessionToken,
   setSessionTokenProvider,
+  syncBrowserStoreTitle,
 } from './lib/apiClient';
 import { getSupabaseClient } from './lib/supabase';
 import {
@@ -112,7 +116,14 @@ const MASTER_TAB_IDS: NavTabId[] = [
 export default function App() {
   const { mode, toggleMode, accent, setAccent } = useAppTheme();
   const [workspace, setWorkspace] = useState<BootstrapPayload | null>(null);
-  const [activeTab, setActiveTab] = useState<NavTabId>('pos');
+  const [activeTab, setActiveTab] = useState<NavTabId>(() => {
+    try {
+      const saved = window.sessionStorage.getItem('pos_active_tab') as NavTabId | null;
+      return saved || 'pos';
+    } catch {
+      return 'pos';
+    }
+  });
   const [shiftAction, setShiftAction] = useState<'none' | 'close' | 'expense'>('none');
   const [selectedBranchId, setSelectedBranchId] = useState<string>('');
   const [masterOpen, setMasterOpen] = useState(true);
@@ -128,11 +139,31 @@ export default function App() {
   useEffect(() => subscribeBluetoothPrinter(setBtState), []);
 
   useEffect(() => {
+    try {
+      window.sessionStorage.setItem('pos_active_tab', activeTab);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (workspace?.store?.name) {
+      syncBrowserStoreTitle(workspace.store.name, workspace.store.tagline);
+    }
+  }, [workspace?.store?.name, workspace?.store?.tagline]);
+
+  useEffect(() => {
     let active = true;
     let subscription: { unsubscribe: () => void } | null = null;
 
     (async () => {
       try {
+        // 1. Restore saved username/password RPC or local session first
+        const restored = await restoreSavedSession();
+        if (restored && active) {
+          setWorkspace(restored);
+        }
+
         const supabase = await getSupabaseClient();
         if (!active) return;
         if (!supabase) {
@@ -140,29 +171,34 @@ export default function App() {
           return;
         }
 
-        const { data: sessionData } = await supabase.auth.getSession();
-        const initialToken = sessionData.session?.access_token;
-        if (initialToken && active) {
-          setSessionTokenProvider(async () => {
-            const { data } = await supabase.auth.getSession();
-            return data.session?.access_token ?? null;
-          });
-          try {
-            const res = await loginWithSupabaseToken(initialToken);
-            if (active) {
-              setWorkspace(res.data);
+        // 2. Fallback to Supabase Auth session if no RPC/local session was restored
+        if (!restored) {
+          const { data: sessionData } = await supabase.auth.getSession();
+          const initialToken = sessionData.session?.access_token;
+          if (initialToken && active) {
+            setSessionTokenProvider(async () => {
+              const { data } = await supabase.auth.getSession();
+              return data.session?.access_token ?? null;
+            });
+            try {
+              const res = await loginWithSupabaseToken(initialToken);
+              if (active) {
+                setWorkspace(res.data);
+              }
+            } catch {
+              // Let LoginScreen handle manual login if auto-restore fails
             }
-          } catch {
-            // Let LoginScreen handle manual login if auto-restore fails
           }
         }
 
         const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
           if (!active) return;
           if (event === 'SIGNED_OUT') {
-            setSessionTokenProvider(null);
-            setSessionToken(null);
-          } else if (session?.access_token) {
+            if (getActiveAuthMode() === 'supabase') {
+              setSessionTokenProvider(null);
+              setSessionToken(null);
+            }
+          } else if (session?.access_token && getActiveAuthMode() === 'supabase') {
             setSessionToken(session.access_token);
           }
         });
@@ -349,9 +385,17 @@ export default function App() {
     try {
       const next = await fetchWorkspaceState();
       setWorkspace(next);
-    } catch {
-      setSessionToken(null);
-      setWorkspace(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      const isAuthInvalid =
+        msg.includes('berakhir') ||
+        msg.includes('tidak ditemukan') ||
+        msg.includes('tidak aktif') ||
+        msg.includes('sesi login');
+      if (isAuthInvalid) {
+        setSessionToken(null);
+        setWorkspace(null);
+      }
     } finally {
       setSyncing(false);
     }
@@ -388,11 +432,14 @@ export default function App() {
   };
 
   if (authRestoring && !workspace) {
+    const cachedName = getCachedStoreName();
     return (
       <div className="min-h-screen bg-[#F5F6F8] dark:bg-[#0B0E14] flex items-center justify-center p-6">
         <div className="flex flex-col items-center gap-3 text-zinc-600 dark:text-zinc-300">
           <BookOpen className="w-8 h-8 text-brand-700 dark:text-brand-500 animate-pulse" />
-          <p className="text-sm font-medium">Memuat ruang kerja KasirNusa...</p>
+          <p className="text-sm font-medium">
+            {cachedName ? `Memuat ${cachedName}...` : 'Memuat ruang kerja...'}
+          </p>
         </div>
       </div>
     );
@@ -746,7 +793,7 @@ export default function App() {
                 </>
               )}
               <span className="truncate font-semibold text-zinc-900 dark:text-zinc-100 font-[var(--font-display)]">
-                {activeNavMeta?.label || 'KasirNusa'}
+                {activeNavMeta?.label || workspace.store.name}
               </span>
             </div>
           </div>

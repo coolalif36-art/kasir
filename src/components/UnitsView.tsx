@@ -1,8 +1,14 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Edit3, Plus, Ruler, Save, Search, Trash2, X } from 'lucide-react';
 import { Product, UnitRecord } from '../types/pos';
 import { formatDateTime, formatNumber } from '../lib/pricing';
-import { deleteUnitApi, saveUnitApi, UnitPayload } from '../lib/apiClient';
+import { bulkDeleteUnitsApi, deleteUnitApi, saveUnitApi, UnitPayload } from '../lib/apiClient';
+import {
+  BulkDeleteConfirmModal,
+  BulkSelectionBar,
+  DEFAULT_PAGE_SIZE,
+  TablePagination,
+} from './TablePagination';
 
 interface UnitsViewProps {
   units: UnitRecord[];
@@ -31,6 +37,10 @@ export const UnitsView: React.FC<UnitsViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
 
   const productCountByUnit = useMemo(() => {
     const map = new Map<string, number>();
@@ -51,6 +61,69 @@ export const UnitsView: React.FC<UnitsViewProps> = ({
         u.conversionNote.toLowerCase().includes(q)
     );
   }, [units, search]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [search]);
+
+  useEffect(() => {
+    const valid = new Set(units.map((u) => u.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [units]);
+
+  const safePage = Math.min(
+    currentPage,
+    Math.max(1, Math.ceil(filtered.length / DEFAULT_PAGE_SIZE))
+  );
+  const paginated = useMemo(() => {
+    const start = (safePage - 1) * DEFAULT_PAGE_SIZE;
+    return filtered.slice(start, start + DEFAULT_PAGE_SIZE);
+  }, [filtered, safePage]);
+
+  const allOnPageSelected =
+    paginated.length > 0 && paginated.every((u) => selectedIds.has(u.id));
+
+  const toggleSelectRow = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectPage = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allOnPageSelected) paginated.forEach((u) => next.delete(u.id));
+      else paginated.forEach((u) => next.add(u.id));
+      return next;
+    });
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedIds.size === 0) return;
+    setBulkDeleting(true);
+    setErrorMsg(null);
+    try {
+      await bulkDeleteUnitsApi(Array.from(selectedIds));
+      setSelectedIds(new Set());
+      setBulkDeleteOpen(false);
+      await onRefreshState();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menghapus satuan terpilih.');
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
 
   const openAdd = () => {
     setEditing(null);
@@ -166,10 +239,34 @@ export const UnitsView: React.FC<UnitsViewProps> = ({
           </span>
         </div>
 
+        {canManage && (
+          <BulkSelectionBar
+            selectedCount={selectedIds.size}
+            totalSelectableCount={filtered.length}
+            allOnPageSelected={allOnPageSelected}
+            itemLabel="satuan"
+            deleting={bulkDeleting}
+            onSelectAllFiltered={() => setSelectedIds(new Set(filtered.map((u) => u.id)))}
+            onClearSelection={() => setSelectedIds(new Set())}
+            onRequestDelete={() => setBulkDeleteOpen(true)}
+          />
+        )}
+
         <div className="overflow-x-auto">
           <table className="w-full min-w-[660px] border-collapse text-left text-sm">
             <thead>
               <tr className="border-b border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                {canManage && (
+                  <th className="pl-5 pr-2 py-3 w-10">
+                    <input
+                      type="checkbox"
+                      checked={allOnPageSelected}
+                      onChange={toggleSelectPage}
+                      aria-label="Pilih semua satuan di halaman ini"
+                      className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                    />
+                  </th>
+                )}
                 <th className="px-5 py-3">Kode</th>
                 <th className="px-4 py-3">Nama Satuan</th>
                 <th className="px-4 py-3">Keterangan / Konversi</th>
@@ -183,7 +280,7 @@ export const UnitsView: React.FC<UnitsViewProps> = ({
               {filtered.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={canManage ? 7 : 6}
+                    colSpan={canManage ? 8 : 6}
                     className="px-5 py-10 text-center text-sm text-zinc-500 dark:text-zinc-400"
                   >
                     <Ruler className="mx-auto mb-2 h-6 w-6 text-zinc-300 dark:text-zinc-600" />
@@ -191,10 +288,29 @@ export const UnitsView: React.FC<UnitsViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                filtered.map((unit) => {
+                paginated.map((unit) => {
                   const usedCount = productCountByUnit.get(unit.name.toLowerCase()) || 0;
+                  const isSelected = selectedIds.has(unit.id);
                   return (
-                    <tr key={unit.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
+                    <tr
+                      key={unit.id}
+                      className={
+                        isSelected
+                          ? 'bg-brand-50/50 dark:bg-brand-950/25'
+                          : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
+                      }
+                    >
+                      {canManage && (
+                        <td className="pl-5 pr-2 py-3.5 w-10">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleSelectRow(unit.id)}
+                            aria-label={`Pilih satuan ${unit.name}`}
+                            className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                          />
+                        </td>
+                      )}
                       <td className="px-5 py-3.5 font-mono text-xs font-semibold text-zinc-700 dark:text-zinc-300">
                         {unit.code}
                       </td>
@@ -263,6 +379,12 @@ export const UnitsView: React.FC<UnitsViewProps> = ({
             </tbody>
           </table>
         </div>
+        <TablePagination
+          totalItems={filtered.length}
+          currentPage={safePage}
+          itemLabel="satuan"
+          onPageChange={setCurrentPage}
+        />
       </div>
 
       {modalOpen && (
@@ -362,6 +484,14 @@ export const UnitsView: React.FC<UnitsViewProps> = ({
           </div>
         </div>
       )}
+      <BulkDeleteConfirmModal
+        open={bulkDeleteOpen}
+        count={selectedIds.size}
+        itemLabel="satuan"
+        deleting={bulkDeleting}
+        onCancel={() => setBulkDeleteOpen(false)}
+        onConfirm={handleBulkDelete}
+      />
     </div>
   );
 };

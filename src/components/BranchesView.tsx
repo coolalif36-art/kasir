@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRightLeft,
   Building2,
@@ -19,12 +19,19 @@ import {
   TransactionRecord,
   getProductBranchStock,
 } from '../types/pos';
-import { formatRupiah } from '../lib/pricing';
+import { formatNumber, formatRupiah } from '../lib/pricing';
 import {
+  bulkDeleteBranchesApi,
   deleteBranchApi,
   saveBranchApi,
   transferBranchStockApi,
 } from '../lib/apiClient';
+import {
+  BulkDeleteConfirmModal,
+  BulkSelectionBar,
+  DEFAULT_PAGE_SIZE,
+  TablePagination,
+} from './TablePagination';
 
 interface BranchesViewProps {
   branches: BranchRecord[];
@@ -85,11 +92,90 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
   const [transferNote, setTransferNote] = useState('');
   const [transferring, setTransferring] = useState(false);
   const [transferError, setTransferError] = useState<string | null>(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
 
   const activeBranches = useMemo(
     () => branches.filter((b) => b.active),
     [branches]
   );
+
+  const deletableBranches = useMemo(
+    () => branches.filter((b) => !b.isMain),
+    [branches]
+  );
+
+  useEffect(() => {
+    const validIds = new Set(deletableBranches.map((b) => b.id));
+    setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+  }, [deletableBranches]);
+
+  const totalPages = Math.max(
+    1,
+    Math.ceil(branches.length / DEFAULT_PAGE_SIZE)
+  );
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedBranches = useMemo(() => {
+    const start = (safePage - 1) * DEFAULT_PAGE_SIZE;
+    return branches.slice(start, start + DEFAULT_PAGE_SIZE);
+  }, [branches, safePage]);
+
+  const deletableOnPage = useMemo(
+    () => paginatedBranches.filter((b) => !b.isMain),
+    [paginatedBranches]
+  );
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allOnPageSelected =
+    deletableOnPage.length > 0 &&
+    deletableOnPage.every((b) => selectedSet.has(b.id));
+  const someOnPageSelected =
+    !allOnPageSelected && deletableOnPage.some((b) => selectedSet.has(b.id));
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSelectPage = () => {
+    const pageIds = deletableOnPage.map((b) => b.id);
+    if (allOnPageSelected) {
+      const pageSet = new Set(pageIds);
+      setSelectedIds((prev) => prev.filter((id) => !pageSet.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...pageIds])));
+    }
+  };
+
+  const handleSelectAllDeletable = () => {
+    setSelectedIds(deletableBranches.map((b) => b.id));
+  };
+
+  const handleBulkDeleteBranches = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkDeleting(true);
+    setNotice(null);
+    try {
+      const res = await bulkDeleteBranchesApi(selectedIds);
+      setSelectedIds([]);
+      setBulkConfirmOpen(false);
+      await onRefreshState();
+      setNotice({
+        type: 'ok',
+        text: `${formatNumber(res.deletedCount)} cabang berhasil dihapus.`,
+      });
+    } catch (err) {
+      setBulkConfirmOpen(false);
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus cabang terpilih.',
+      });
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
 
   const branchMetrics = useMemo(() => {
     const map: Record<
@@ -411,9 +497,44 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
         </div>
       </div>
 
+      {/* Bulk selection bar for non-main branches */}
+      {canManage && deletableBranches.length > 0 && (
+        <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs">
+            <label className="inline-flex items-center gap-2.5 font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={allOnPageSelected}
+                ref={(el) => {
+                  if (el) el.indeterminate = someOnPageSelected;
+                }}
+                onChange={toggleSelectPage}
+                className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+              />
+              <span>
+                Pilih semua cabang non-utama di halaman ini ({formatNumber(deletableOnPage.length)})
+              </span>
+            </label>
+            <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              Cabang utama tidak dapat dihapus
+            </span>
+          </div>
+          <BulkSelectionBar
+            selectedCount={selectedIds.length}
+            totalSelectableCount={deletableBranches.length}
+            allOnPageSelected={allOnPageSelected}
+            itemLabel="cabang"
+            deleting={bulkDeleting}
+            onSelectAllFiltered={handleSelectAllDeletable}
+            onClearSelection={() => setSelectedIds([])}
+            onRequestDelete={() => setBulkConfirmOpen(true)}
+          />
+        </div>
+      )}
+
       {/* Branch Cards Grid */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {branches.map((branch) => {
+        {paginatedBranches.map((branch) => {
           const stats = branchMetrics[branch.id] || {
             totalUnits: 0,
             availableSkus: 0,
@@ -423,37 +544,51 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
             staffCount: 0,
           };
           const isActive = branch.id === activeBranchId;
+          const isSelected = selectedSet.has(branch.id);
 
           return (
             <div
               key={branch.id}
               className={`rounded-2xl border bg-white dark:bg-[#121620] p-5 flex flex-col justify-between gap-4 transition-all ${
-                isActive
-                  ? 'border-brand-600 ring-2 ring-brand-600/15'
-                  : 'border-zinc-200/90 dark:border-zinc-800'
+                isSelected
+                  ? 'border-rose-400 dark:border-rose-700 ring-2 ring-rose-500/15 bg-rose-50/30 dark:bg-rose-950/15'
+                  : isActive
+                    ? 'border-brand-600 ring-2 ring-brand-600/15'
+                    : 'border-zinc-200/90 dark:border-zinc-800'
               } ${!branch.active ? 'opacity-65' : ''}`}
             >
               <div className="space-y-3">
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-mono text-xs font-semibold text-brand-700 dark:text-brand-500">
-                        {branch.code}
-                      </span>
-                      {branch.isMain && (
-                        <span className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-400">
-                          · Cabang Utama
+                  <div className="min-w-0 flex-1 flex items-start gap-2.5">
+                    {canManage && !branch.isMain && (
+                      <input
+                        type="checkbox"
+                        aria-label={`Pilih cabang ${branch.name}`}
+                        checked={isSelected}
+                        onChange={() => toggleSelectOne(branch.id)}
+                        className="mt-1 h-4 w-4 shrink-0 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                      />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-mono text-xs font-semibold text-brand-700 dark:text-brand-500">
+                          {branch.code}
                         </span>
-                      )}
-                      {!branch.active && (
-                        <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
-                          · Nonaktif
-                        </span>
-                      )}
+                        {branch.isMain && (
+                          <span className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-400">
+                            · Cabang Utama
+                          </span>
+                        )}
+                        {!branch.active && (
+                          <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                            · Nonaktif
+                          </span>
+                        )}
+                      </div>
+                      <h3 className="mt-0.5 text-base font-bold text-zinc-900 dark:text-zinc-100 truncate">
+                        {branch.name}
+                      </h3>
                     </div>
-                    <h3 className="mt-0.5 text-base font-bold text-zinc-900 dark:text-zinc-100 truncate">
-                      {branch.name}
-                    </h3>
                   </div>
 
                   {isActive && (
@@ -585,6 +720,18 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
           );
         })}
       </div>
+
+      {branches.length > 0 && (
+        <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] overflow-hidden">
+          <TablePagination
+            totalItems={branches.length}
+            currentPage={safePage}
+            pageSize={DEFAULT_PAGE_SIZE}
+            itemLabel="cabang"
+            onPageChange={setCurrentPage}
+          />
+        </div>
+      )}
 
       {/* Add / Edit Branch Modal */}
       {modalOpen && (
@@ -878,6 +1025,15 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
           </div>
         </div>
       )}
+      <BulkDeleteConfirmModal
+        open={bulkConfirmOpen}
+        count={selectedIds.length}
+        itemLabel="cabang"
+        description={`Sebanyak ${formatNumber(selectedIds.length)} cabang non-utama yang dipilih akan dihapus permanen. Cabang utama tetap aman.`}
+        deleting={bulkDeleting}
+        onCancel={() => setBulkConfirmOpen(false)}
+        onConfirm={handleBulkDeleteBranches}
+      />
     </div>
   );
 };

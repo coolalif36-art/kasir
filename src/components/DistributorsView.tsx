@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Edit3, FileText, PackagePlus, Plus, Search, Trash2, X } from 'lucide-react';
 import {
   Distributor,
@@ -8,12 +8,19 @@ import {
 } from '../types/pos';
 import { formatDateTime, formatNumber, formatRupiah } from '../lib/pricing';
 import {
+  bulkDeleteDistributorsApi,
   createDistributorPurchaseApi,
   deleteDistributorApi,
   DistributorPayload,
   saveDistributorApi,
 } from '../lib/apiClient';
 import { exportDistributorsReportPdf } from '../lib/pdfReports';
+import {
+  BulkDeleteConfirmModal,
+  BulkSelectionBar,
+  DEFAULT_PAGE_SIZE,
+  TablePagination,
+} from './TablePagination';
 
 interface DistributorsViewProps {
   store: StoreConfig;
@@ -70,6 +77,11 @@ export const DistributorsView: React.FC<DistributorsViewProps> = ({
   const [poError, setPoError] = useState<string | null>(null);
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [distPage, setDistPage] = useState(1);
+  const [purchasePage, setPurchasePage] = useState(1);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
 
   const totalPurchaseAmount = useMemo(
     () => purchases.reduce((sum, p) => sum + p.totalAmount, 0),
@@ -98,6 +110,82 @@ export const DistributorsView: React.FC<DistributorsViewProps> = ({
         p.items.some((i) => i.productName.toLowerCase().includes(q))
     );
   }, [purchases, search]);
+
+  useEffect(() => {
+    setDistPage(1);
+    setPurchasePage(1);
+  }, [search]);
+
+  useEffect(() => {
+    const validIds = new Set(distributors.map((d) => d.id));
+    setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+  }, [distributors]);
+
+  const distTotalPages = Math.max(
+    1,
+    Math.ceil(filteredDistributors.length / DEFAULT_PAGE_SIZE)
+  );
+  const safeDistPage = Math.min(distPage, distTotalPages);
+  const paginatedDistributors = useMemo(() => {
+    const start = (safeDistPage - 1) * DEFAULT_PAGE_SIZE;
+    return filteredDistributors.slice(start, start + DEFAULT_PAGE_SIZE);
+  }, [filteredDistributors, safeDistPage]);
+
+  const purchaseTotalPages = Math.max(
+    1,
+    Math.ceil(filteredPurchases.length / DEFAULT_PAGE_SIZE)
+  );
+  const safePurchasePage = Math.min(purchasePage, purchaseTotalPages);
+  const paginatedPurchases = useMemo(() => {
+    const start = (safePurchasePage - 1) * DEFAULT_PAGE_SIZE;
+    return filteredPurchases.slice(start, start + DEFAULT_PAGE_SIZE);
+  }, [filteredPurchases, safePurchasePage]);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allOnPageSelected =
+    paginatedDistributors.length > 0 &&
+    paginatedDistributors.every((d) => selectedSet.has(d.id));
+  const someOnPageSelected =
+    !allOnPageSelected &&
+    paginatedDistributors.some((d) => selectedSet.has(d.id));
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSelectPage = () => {
+    const pageIds = paginatedDistributors.map((d) => d.id);
+    if (allOnPageSelected) {
+      const pageSet = new Set(pageIds);
+      setSelectedIds((prev) => prev.filter((id) => !pageSet.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...pageIds])));
+    }
+  };
+
+  const handleSelectAllFiltered = () => {
+    setSelectedIds(filteredDistributors.map((d) => d.id));
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkDeleting(true);
+    try {
+      await bulkDeleteDistributorsApi(selectedIds);
+      setSelectedIds([]);
+      setBulkConfirmOpen(false);
+      await onRefreshState();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Gagal menghapus distributor terpilih.'
+      );
+      setBulkConfirmOpen(false);
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
 
   const openCreateModal = () => {
     setEditing(null);
@@ -301,139 +389,202 @@ export const DistributorsView: React.FC<DistributorsViewProps> = ({
         </div>
 
         {activeTab === 'list' ? (
-          <div className="overflow-x-auto">
-            {filteredDistributors.length === 0 ? (
-              <div className="p-10 text-center space-y-2">
-                <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">Belum ada distributor terdaftar</p>
-                <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                  Tambahkan data pemasok/supplier untuk melacak asal barang dan mencatat pembelian
-                  stok masuk.
-                </p>
-              </div>
-            ) : (
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                    <th className="py-3 px-4">Distributor &amp; Kode</th>
-                    <th className="py-3 px-3">PIC &amp; Kontak</th>
-                    <th className="py-3 px-3">Kategori Suplai</th>
-                    <th className="py-3 px-3">Termin Bayar</th>
-                    <th className="py-3 px-3 text-right">Produk Terkait</th>
-                    {(canManage || canAdjustStock) && <th className="py-3 px-4 text-right">Aksi</th>}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-sm">
-                  {filteredDistributors.map((d) => {
-                    const linkedCount = products.filter((p) => p.distributorId === d.id).length;
-                    return (
-                      <tr key={d.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
-                        <td className="py-3 px-4">
-                          <div className="font-medium text-zinc-900 dark:text-zinc-100">{d.name}</div>
-                          <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-                            <span className="font-mono">{d.code}</span>
-                            {d.address && (
-                              <>
-                                <span aria-hidden="true"> · </span>
-                                <span>{d.address}</span>
-                              </>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-3 px-3 text-xs">
-                          <div className="font-medium text-zinc-800 dark:text-zinc-200">{d.contactPerson || '-'}</div>
-                          <div className="text-zinc-500 dark:text-zinc-400 font-mono mt-0.5">{d.phone || '-'}</div>
-                        </td>
-                        <td className="py-3 px-3 text-xs text-zinc-700 dark:text-zinc-300">{d.supplyCategory || '-'}</td>
-                        <td className="py-3 px-3 text-xs text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
-                          {d.paymentTerms}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-zinc-900 dark:text-zinc-100">
-                          {linkedCount} SKU
-                        </td>
-                        {(canManage || canAdjustStock) && (
-                          <td className="py-3 px-4 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1">
-                              {canAdjustStock && products.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => openPurchaseModal(d.id)}
-                                  className="px-2.5 py-1.5 text-xs font-medium text-brand-800 dark:text-brand-200 border border-brand-200 dark:border-brand-800 bg-brand-50 dark:bg-brand-900/30 hover:bg-brand-100 dark:hover:bg-brand-900/50 rounded-md cursor-pointer"
-                                >
-                                  Restok
-                                </button>
-                              )}
-                              {canManage && (
+          <>
+            {canManage && (
+              <BulkSelectionBar
+                selectedCount={selectedIds.length}
+                totalSelectableCount={filteredDistributors.length}
+                allOnPageSelected={allOnPageSelected}
+                itemLabel="distributor"
+                deleting={bulkDeleting}
+                onSelectAllFiltered={handleSelectAllFiltered}
+                onClearSelection={() => setSelectedIds([])}
+                onRequestDelete={() => setBulkConfirmOpen(true)}
+              />
+            )}
+            <div className="overflow-x-auto">
+              {filteredDistributors.length === 0 ? (
+                <div className="p-10 text-center space-y-2">
+                  <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">Belum ada distributor terdaftar</p>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Tambahkan data pemasok/supplier untuk melacak asal barang dan mencatat pembelian
+                    stok masuk.
+                  </p>
+                </div>
+              ) : (
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                      {canManage && (
+                        <th className="py-3 pl-4 pr-2 w-10">
+                          <input
+                            type="checkbox"
+                            aria-label="Pilih semua distributor di halaman ini"
+                            checked={allOnPageSelected}
+                            ref={(el) => {
+                              if (el) el.indeterminate = someOnPageSelected;
+                            }}
+                            onChange={toggleSelectPage}
+                            className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                          />
+                        </th>
+                      )}
+                      <th className="py-3 px-4">Distributor &amp; Kode</th>
+                      <th className="py-3 px-3">PIC &amp; Kontak</th>
+                      <th className="py-3 px-3">Kategori Suplai</th>
+                      <th className="py-3 px-3">Termin Bayar</th>
+                      <th className="py-3 px-3 text-right">Produk Terkait</th>
+                      {(canManage || canAdjustStock) && <th className="py-3 px-4 text-right">Aksi</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-sm">
+                    {paginatedDistributors.map((d) => {
+                      const linkedCount = products.filter((p) => p.distributorId === d.id).length;
+                      const isSelected = selectedSet.has(d.id);
+                      return (
+                        <tr
+                          key={d.id}
+                          className={
+                            isSelected
+                              ? 'bg-rose-50/50 dark:bg-rose-950/20'
+                              : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
+                          }
+                        >
+                          {canManage && (
+                            <td className="py-3 pl-4 pr-2 w-10">
+                              <input
+                                type="checkbox"
+                                aria-label={`Pilih distributor ${d.name}`}
+                                checked={isSelected}
+                                onChange={() => toggleSelectOne(d.id)}
+                                className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                              />
+                            </td>
+                          )}
+                          <td className="py-3 px-4">
+                            <div className="font-medium text-zinc-900 dark:text-zinc-100">{d.name}</div>
+                            <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                              <span className="font-mono">{d.code}</span>
+                              {d.address && (
                                 <>
-                                  <button
-                                    type="button"
-                                    onClick={() => openEditModal(d)}
-                                    className="p-1.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-md cursor-pointer"
-                                  >
-                                    <Edit3 className="w-4 h-4" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmDeleteId(d.id)}
-                                    className="p-1.5 text-zinc-400 dark:text-zinc-500 hover:text-red-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md cursor-pointer"
-                                  >
-                                    <Trash2 className="w-4 h-4" />
-                                  </button>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>{d.address}</span>
                                 </>
                               )}
                             </div>
                           </td>
-                        )}
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-          </div>
+                          <td className="py-3 px-3 text-xs">
+                            <div className="font-medium text-zinc-800 dark:text-zinc-200">{d.contactPerson || '-'}</div>
+                            <div className="text-zinc-500 dark:text-zinc-400 font-mono mt-0.5">{d.phone || '-'}</div>
+                          </td>
+                          <td className="py-3 px-3 text-xs text-zinc-700 dark:text-zinc-300">{d.supplyCategory || '-'}</td>
+                          <td className="py-3 px-3 text-xs text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
+                            {d.paymentTerms}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono tabular-nums text-zinc-900 dark:text-zinc-100">
+                            {linkedCount} SKU
+                          </td>
+                          {(canManage || canAdjustStock) && (
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                {canAdjustStock && products.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openPurchaseModal(d.id)}
+                                    className="px-2.5 py-1.5 text-xs font-medium text-brand-800 dark:text-brand-200 border border-brand-200 dark:border-brand-800 bg-brand-50 dark:bg-brand-900/30 hover:bg-brand-100 dark:hover:bg-brand-900/50 rounded-md cursor-pointer"
+                                  >
+                                    Restok
+                                  </button>
+                                )}
+                                {canManage && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditModal(d)}
+                                      className="p-1.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-md cursor-pointer"
+                                    >
+                                      <Edit3 className="w-4 h-4" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteId(d.id)}
+                                      className="p-1.5 text-zinc-400 dark:text-zinc-500 hover:text-red-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md cursor-pointer"
+                                    >
+                                      <Trash2 className="w-4 h-4" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            <TablePagination
+              totalItems={filteredDistributors.length}
+              currentPage={safeDistPage}
+              pageSize={DEFAULT_PAGE_SIZE}
+              itemLabel="distributor"
+              onPageChange={setDistPage}
+            />
+          </>
         ) : (
-          <div className="overflow-x-auto">
-            {filteredPurchases.length === 0 ? (
-              <div className="p-10 text-center text-sm text-zinc-500 dark:text-zinc-400">
-                Belum ada riwayat pembelian stok dari distributor.
-              </div>
-            ) : (
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                    <th className="py-3 px-4">No. Faktur &amp; Waktu</th>
-                    <th className="py-3 px-3">Distributor</th>
-                    <th className="py-3 px-3">Daftar Barang Masuk</th>
-                    <th className="py-3 px-3 text-right">Total Pembelian</th>
-                    <th className="py-3 px-4">Dicatat Oleh</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-sm">
-                  {filteredPurchases.map((po) => (
-                    <tr key={po.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        <div className="font-mono text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                          {po.invoiceNumber}
-                        </div>
-                        <div className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 mt-0.5">
-                          {formatDateTime(po.createdAt)}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 font-medium text-zinc-900 dark:text-zinc-100 text-xs">
-                        {po.distributorName}
-                      </td>
-                      <td className="py-3 px-3 text-xs text-zinc-600 dark:text-zinc-400">
-                        {po.items.map((i) => `${i.productName} (+${i.qty})`).join(', ')}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
-                        {formatRupiah(po.totalAmount)}
-                      </td>
-                      <td className="py-3 px-4 text-xs text-zinc-600 dark:text-zinc-400">{po.actorName}</td>
+          <>
+            <div className="overflow-x-auto">
+              {filteredPurchases.length === 0 ? (
+                <div className="p-10 text-center text-sm text-zinc-500 dark:text-zinc-400">
+                  Belum ada riwayat pembelian stok dari distributor.
+                </div>
+              ) : (
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                      <th className="py-3 px-4">No. Faktur &amp; Waktu</th>
+                      <th className="py-3 px-3">Distributor</th>
+                      <th className="py-3 px-3">Daftar Barang Masuk</th>
+                      <th className="py-3 px-3 text-right">Total Pembelian</th>
+                      <th className="py-3 px-4">Dicatat Oleh</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-sm">
+                    {paginatedPurchases.map((po) => (
+                      <tr key={po.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <div className="font-mono text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                            {po.invoiceNumber}
+                          </div>
+                          <div className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 mt-0.5">
+                            {formatDateTime(po.createdAt)}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 font-medium text-zinc-900 dark:text-zinc-100 text-xs">
+                          {po.distributorName}
+                        </td>
+                        <td className="py-3 px-3 text-xs text-zinc-600 dark:text-zinc-400">
+                          {po.items.map((i) => `${i.productName} (+${i.qty})`).join(', ')}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
+                          {formatRupiah(po.totalAmount)}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-zinc-600 dark:text-zinc-400">{po.actorName}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            <TablePagination
+              totalItems={filteredPurchases.length}
+              currentPage={safePurchasePage}
+              pageSize={DEFAULT_PAGE_SIZE}
+              itemLabel="faktur pembelian"
+              onPageChange={setPurchasePage}
+            />
+          </>
         )}
       </div>
 
@@ -786,6 +937,15 @@ export const DistributorsView: React.FC<DistributorsViewProps> = ({
           </div>
         </div>
       )}
+      <BulkDeleteConfirmModal
+        open={bulkConfirmOpen}
+        count={selectedIds.length}
+        itemLabel="distributor"
+        description={`Sebanyak ${formatNumber(selectedIds.length)} distributor yang dipilih akan dihapus permanen. Produk yang sudah ada di katalog tetap tersimpan.`}
+        deleting={bulkDeleting}
+        onCancel={() => setBulkConfirmOpen(false)}
+        onConfirm={handleBulkDelete}
+      />
     </div>
   );
 };

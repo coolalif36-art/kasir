@@ -95,8 +95,23 @@ interface PosDatabase {
 }
 
 // =========================================================================
-// In-Memory Client Session State (Never stores tokens in localStorage)
+// Client Session State & Persistence Across Page Refresh
 // =========================================================================
+const PERSISTED_SESSION_KEY = 'pos_active_session_v1';
+const STORE_NAME_CACHE_KEY = 'pos_store_name_cache';
+const STORE_TITLE_CACHE_KEY = 'pos_store_title_cache';
+
+interface PersistedClientSession {
+  mode: 'staff_rpc' | 'local';
+  token: string;
+  userId: string;
+  username?: string;
+  displayName?: string;
+  role?: UserRole;
+  branchId?: string;
+  branchName?: string;
+}
+
 let sessionToken: string | null = null;
 let tokenProvider: (() => Promise<string | null>) | null = null;
 let activeAuthMode: 'supabase' | 'staff_rpc' | 'local' | null = null;
@@ -105,6 +120,82 @@ let activeUserId: string | null = null;
 let activeSupabaseAuthUid: string | null = null;
 let cachedDb: PosDatabase | null = null;
 
+function savePersistedSession(session: PersistedClientSession): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(PERSISTED_SESSION_KEY, JSON.stringify(session));
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
+function readPersistedSession(): PersistedClientSession | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(PERSISTED_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedClientSession> | null;
+    if (
+      !parsed ||
+      (parsed.mode !== 'staff_rpc' && parsed.mode !== 'local') ||
+      typeof parsed.token !== 'string' ||
+      !parsed.token ||
+      typeof parsed.userId !== 'string' ||
+      !parsed.userId
+    ) {
+      return null;
+    }
+    return parsed as PersistedClientSession;
+  } catch {
+    return null;
+  }
+}
+
+function clearPersistedSession(): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(PERSISTED_SESSION_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getCachedStoreName(): string {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const saved = window.localStorage.getItem(STORE_NAME_CACHE_KEY)?.trim();
+      if (saved) return saved;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return '';
+}
+
+export function syncBrowserStoreTitle(storeName?: string | null, tagline?: string | null): void {
+  const cleanName = (storeName || '').trim();
+  const cleanTagline = (tagline || '').trim();
+  if (!cleanName) return;
+  const fullTitle = cleanTagline ? `${cleanName} — ${cleanTagline}` : cleanName;
+  if (typeof document !== 'undefined') {
+    document.title = fullTitle;
+  }
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(STORE_NAME_CACHE_KEY, cleanName);
+      window.localStorage.setItem(STORE_TITLE_CACHE_KEY, fullTitle);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getActiveAuthMode(): 'supabase' | 'staff_rpc' | 'local' | null {
+  return activeAuthMode;
+}
+
 export function setSessionToken(token: string | null): void {
   sessionToken = token;
   if (!token) {
@@ -112,6 +203,7 @@ export function setSessionToken(token: string | null): void {
       const oldToken = activeStaffToken;
       staffLogoutViaRpc(oldToken).catch(() => {});
     }
+    clearPersistedSession();
     tokenProvider = null;
     activeAuthMode = null;
     activeStaffToken = null;
@@ -1100,6 +1192,16 @@ export async function setupOwnerAccount(payload: {
     activeUserId = registered.userId;
     activeSupabaseAuthUid = null;
     sessionToken = registered.token;
+    savePersistedSession({
+      mode: 'staff_rpc',
+      token: registered.token,
+      userId: registered.userId,
+      username: registered.username,
+      displayName: registered.displayName,
+      role: 'owner',
+      branchId: registered.branchId || undefined,
+      branchName: registered.branchName || 'Semua Cabang',
+    });
 
     const raw = await loadStoreStateClient(registered.token);
     const db = hydratePosDatabase(raw as Partial<PosDatabase> | null);
@@ -1178,6 +1280,14 @@ export async function setupOwnerAccount(payload: {
   activeStaffToken = null;
   activeUserId = owner.id;
   sessionToken = localToken;
+  savePersistedSession({
+    mode: 'local',
+    token: localToken,
+    userId: owner.id,
+    username: owner.username,
+    displayName: owner.displayName,
+    role: 'owner',
+  });
   await persistDb(db);
 
   return { token: localToken, data: buildBootstrapForUser(db, owner) };
@@ -1200,6 +1310,16 @@ export async function loginWithCredentials(payload: {
     activeUserId = staffAuth.userId;
     activeSupabaseAuthUid = null;
     sessionToken = staffAuth.token;
+    savePersistedSession({
+      mode: 'staff_rpc',
+      token: staffAuth.token,
+      userId: staffAuth.userId,
+      username: staffAuth.username,
+      displayName: staffAuth.displayName,
+      role: staffAuth.role,
+      branchId: staffAuth.branchId || undefined,
+      branchName: staffAuth.branchName || undefined,
+    });
 
     const raw = await loadStoreStateClient(staffAuth.token);
     const db = hydratePosDatabase(raw as Partial<PosDatabase> | null);
@@ -1240,8 +1360,101 @@ export async function loginWithCredentials(payload: {
   activeStaffToken = null;
   activeUserId = user.id;
   sessionToken = localToken;
+  savePersistedSession({
+    mode: 'local',
+    token: localToken,
+    userId: user.id,
+    username: user.username,
+    displayName: user.displayName,
+    role: user.role,
+  });
   cachedDb = db;
   return { token: localToken, data: buildBootstrapForUser(db, user) };
+}
+
+export async function restoreSavedSession(): Promise<BootstrapPayload | null> {
+  const saved = readPersistedSession();
+  if (!saved) return null;
+
+  try {
+    if (saved.mode === 'staff_rpc') {
+      if (!isSupabaseClientConfigured()) {
+        clearPersistedSession();
+        return null;
+      }
+      activeAuthMode = 'staff_rpc';
+      activeStaffToken = saved.token;
+      activeUserId = saved.userId;
+      activeSupabaseAuthUid = null;
+      sessionToken = saved.token;
+
+      const raw = await loadStoreStateClient(saved.token);
+      const db = hydratePosDatabase(raw as Partial<PosDatabase> | null);
+
+      let user = db.users.find((u) => u.id === saved.userId);
+      if (!user && saved.username && saved.displayName && saved.role) {
+        const now = new Date().toISOString();
+        user = {
+          id: saved.userId,
+          username: saved.username,
+          displayName: saved.displayName,
+          role: saved.role,
+          branchId: saved.branchId || undefined,
+          branchName: saved.branchName || undefined,
+          active: true,
+          createdAt: now,
+          updatedAt: now,
+        };
+        db.users.push(user);
+      }
+
+      if (!user || !user.active) {
+        clearPersistedSession();
+        activeAuthMode = null;
+        activeStaffToken = null;
+        activeUserId = null;
+        sessionToken = null;
+        cachedDb = null;
+        return null;
+      }
+
+      cachedDb = db;
+      return buildBootstrapForUser(db, user);
+    }
+
+    if (saved.mode === 'local' && !isSupabaseClientConfigured()) {
+      const raw = await loadStoreStateClient(null);
+      const db = hydratePosDatabase(raw as Partial<PosDatabase> | null);
+      const user = db.users.find((u) => u.id === saved.userId && u.active);
+      if (!user) {
+        clearPersistedSession();
+        return null;
+      }
+      activeAuthMode = 'local';
+      activeStaffToken = null;
+      activeUserId = user.id;
+      sessionToken = saved.token;
+      cachedDb = db;
+      return buildBootstrapForUser(db, user);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    const isAuthInvalid =
+      msg.includes('berakhir') ||
+      msg.includes('tidak valid') ||
+      msg.includes('tidak aktif') ||
+      msg.includes('sesi');
+    if (isAuthInvalid) {
+      clearPersistedSession();
+    }
+    activeAuthMode = null;
+    activeStaffToken = null;
+    activeUserId = null;
+    sessionToken = null;
+    cachedDb = null;
+  }
+
+  return null;
 }
 
 export async function fetchWorkspaceState(): Promise<BootstrapPayload> {
@@ -1688,6 +1901,27 @@ export async function deleteProductApi(id: string): Promise<void> {
   await persistDb(db);
 }
 
+export async function bulkDeleteProductsApi(ids: string[]): Promise<{ deletedCount: number }> {
+  const { db, user } = await requireActiveContext(false);
+  assertPerm(db, user, 'inventory_manage');
+  const idSet = new Set(ids.filter(Boolean));
+  if (idSet.size === 0) return { deletedCount: 0 };
+  const before = db.products.length;
+  db.products = db.products.filter((p) => !idSet.has(p.id));
+  const deletedCount = before - db.products.length;
+  if (deletedCount > 0) {
+    recordAuditLog(
+      db,
+      user,
+      'inventory',
+      'Hapus Massal Barang',
+      `Menghapus ${deletedCount} barang dari katalog secara massal`
+    );
+    await persistDb(db);
+  }
+  return { deletedCount };
+}
+
 export async function importExcelProductsApi(
   rows: ExcelProductRow[],
   branchId?: string
@@ -2019,6 +2253,27 @@ export async function deleteBranchApi(id: string): Promise<void> {
   await persistDb(db);
 }
 
+export async function bulkDeleteBranchesApi(ids: string[]): Promise<{ deletedCount: number }> {
+  const { db, user } = await requireActiveContext(false);
+  assertPerm(db, user, 'branches_manage');
+  const idSet = new Set(ids.filter(Boolean));
+  if (idSet.size === 0) return { deletedCount: 0 };
+  const before = db.branches.length;
+  db.branches = db.branches.filter((b) => b.isMain || !idSet.has(b.id));
+  const deletedCount = before - db.branches.length;
+  if (deletedCount > 0) {
+    recordAuditLog(
+      db,
+      user,
+      'system',
+      'Hapus Massal Cabang',
+      `Menghapus ${deletedCount} cabang secara massal`
+    );
+    await persistDb(db);
+  }
+  return { deletedCount };
+}
+
 export interface DistributorPayload {
   code: string;
   name: string;
@@ -2089,6 +2344,27 @@ export async function deleteDistributorApi(id: string): Promise<void> {
   await persistDb(db);
 }
 
+export async function bulkDeleteDistributorsApi(ids: string[]): Promise<{ deletedCount: number }> {
+  const { db, user } = await requireActiveContext(false);
+  assertPerm(db, user, 'distributors_manage');
+  const idSet = new Set(ids.filter(Boolean));
+  if (idSet.size === 0) return { deletedCount: 0 };
+  const before = db.distributors.length;
+  db.distributors = db.distributors.filter((d) => !idSet.has(d.id));
+  const deletedCount = before - db.distributors.length;
+  if (deletedCount > 0) {
+    recordAuditLog(
+      db,
+      user,
+      'inventory',
+      'Hapus Massal Distributor',
+      `Menghapus ${deletedCount} distributor secara massal`
+    );
+    await persistDb(db);
+  }
+  return { deletedCount };
+}
+
 export interface CategoryPayload {
   code: string;
   name: string;
@@ -2147,6 +2423,27 @@ export async function deleteCategoryApi(id: string): Promise<void> {
   await persistDb(db);
 }
 
+export async function bulkDeleteCategoriesApi(ids: string[]): Promise<{ deletedCount: number }> {
+  const { db, user } = await requireActiveContext(false);
+  assertPerm(db, user, 'inventory_manage');
+  const idSet = new Set(ids.filter(Boolean));
+  if (idSet.size === 0) return { deletedCount: 0 };
+  const before = db.categories.length;
+  db.categories = db.categories.filter((c) => !idSet.has(c.id));
+  const deletedCount = before - db.categories.length;
+  if (deletedCount > 0) {
+    recordAuditLog(
+      db,
+      user,
+      'inventory',
+      'Hapus Massal Kategori',
+      `Menghapus ${deletedCount} kategori barang secara massal`
+    );
+    await persistDb(db);
+  }
+  return { deletedCount };
+}
+
 export interface UnitPayload {
   code: string;
   name: string;
@@ -2195,6 +2492,27 @@ export async function deleteUnitApi(id: string): Promise<void> {
   assertPerm(db, user, 'inventory_manage');
   db.units = db.units.filter((u) => u.id !== id);
   await persistDb(db);
+}
+
+export async function bulkDeleteUnitsApi(ids: string[]): Promise<{ deletedCount: number }> {
+  const { db, user } = await requireActiveContext(false);
+  assertPerm(db, user, 'inventory_manage');
+  const idSet = new Set(ids.filter(Boolean));
+  if (idSet.size === 0) return { deletedCount: 0 };
+  const before = db.units.length;
+  db.units = db.units.filter((u) => !idSet.has(u.id));
+  const deletedCount = before - db.units.length;
+  if (deletedCount > 0) {
+    recordAuditLog(
+      db,
+      user,
+      'inventory',
+      'Hapus Massal Satuan',
+      `Menghapus ${deletedCount} satuan barang secara massal`
+    );
+    await persistDb(db);
+  }
+  return { deletedCount };
 }
 
 export interface MemberPayload {
@@ -2261,6 +2579,27 @@ export async function deleteMemberApi(id: string): Promise<void> {
   assertPerm(db, user, 'members_manage');
   db.members = db.members.filter((m) => m.id !== id);
   await persistDb(db);
+}
+
+export async function bulkDeleteMembersApi(ids: string[]): Promise<{ deletedCount: number }> {
+  const { db, user } = await requireActiveContext(false);
+  assertPerm(db, user, 'members_manage');
+  const idSet = new Set(ids.filter(Boolean));
+  if (idSet.size === 0) return { deletedCount: 0 };
+  const before = db.members.length;
+  db.members = db.members.filter((m) => !idSet.has(m.id));
+  const deletedCount = before - db.members.length;
+  if (deletedCount > 0) {
+    recordAuditLog(
+      db,
+      user,
+      'users',
+      'Hapus Massal Member',
+      `Menghapus ${deletedCount} member secara massal`
+    );
+    await persistDb(db);
+  }
+  return { deletedCount };
 }
 
 // =========================================================================

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRightLeft,
   ArrowUpDown,
@@ -32,6 +32,7 @@ import {
 import { formatDateTime, formatNumber, formatRupiah } from '../lib/pricing';
 import {
   adjustProductStockApi,
+  bulkDeleteProductsApi,
   deleteProductApi,
   importExcelProductsApi,
   ProductPayload,
@@ -46,6 +47,12 @@ import {
   parseExcelProductsFile,
 } from '../lib/excelImport';
 import { exportInventoryReportPdf, exportStockLogsPdf } from '../lib/pdfReports';
+import {
+  BulkDeleteConfirmModal,
+  BulkSelectionBar,
+  DEFAULT_PAGE_SIZE,
+  TablePagination,
+} from './TablePagination';
 
 interface InventoryViewProps {
   store: StoreConfig;
@@ -188,6 +195,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [importResultMsg, setImportResultMsg] = useState<string | null>(null);
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [catalogPage, setCatalogPage] = useState(1);
+  const [logsPage, setLogsPage] = useState(1);
 
   const activeBranches = useMemo(
     () => branches.filter((b) => b.active),
@@ -244,6 +256,79 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         log.referenceId.toLowerCase().includes(q)
     );
   }, [stockLogs, search]);
+
+  useEffect(() => {
+    setCatalogPage(1);
+    setLogsPage(1);
+  }, [search, typeFilter, categoryFilter, stockFilter, activeBranch.id]);
+
+  useEffect(() => {
+    const validIds = new Set(products.map((p) => p.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [products]);
+
+  const safeCatalogPage = Math.min(
+    catalogPage,
+    Math.max(1, Math.ceil(filteredProducts.length / DEFAULT_PAGE_SIZE))
+  );
+  const paginatedProducts = useMemo(() => {
+    const start = (safeCatalogPage - 1) * DEFAULT_PAGE_SIZE;
+    return filteredProducts.slice(start, start + DEFAULT_PAGE_SIZE);
+  }, [filteredProducts, safeCatalogPage]);
+
+  const safeLogsPage = Math.min(
+    logsPage,
+    Math.max(1, Math.ceil(filteredLogs.length / DEFAULT_PAGE_SIZE))
+  );
+  const paginatedLogs = useMemo(() => {
+    const start = (safeLogsPage - 1) * DEFAULT_PAGE_SIZE;
+    return filteredLogs.slice(start, start + DEFAULT_PAGE_SIZE);
+  }, [filteredLogs, safeLogsPage]);
+
+  const allOnPageSelected =
+    paginatedProducts.length > 0 && paginatedProducts.every((p) => selectedIds.has(p.id));
+
+  const toggleSelectRow = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectPage = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allOnPageSelected) {
+        paginatedProducts.forEach((p) => next.delete(p.id));
+      } else {
+        paginatedProducts.forEach((p) => next.add(p.id));
+      }
+      return next;
+    });
+  };
+
+  const handleBulkDeleteProducts = async () => {
+    if (selectedIds.size === 0) return;
+    setBulkDeleting(true);
+    try {
+      await bulkDeleteProductsApi(Array.from(selectedIds));
+      setSelectedIds(new Set());
+      setBulkDeleteOpen(false);
+      await onRefreshState();
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
 
   const validImportRows = useMemo(() => importRows.filter((r) => !r.error), [importRows]);
 
@@ -757,37 +842,82 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         </div>
 
         {activeTab === 'catalog' ? (
-          <div className="overflow-x-auto">
-            {filteredProducts.length === 0 ? (
-              <div className="p-10 text-center space-y-2">
-                <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">Belum ada barang di daftar ini</p>
-                <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                  Tambahkan barang manual atau gunakan menu Import Excel untuk unggah katalog massal.
-                </p>
-              </div>
-            ) : (
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                    <th className="py-3 px-4">Buku / ATK, Penerbit &amp; Rak</th>
-                    <th className="py-3 px-3 text-right">Stok ({activeBranch.code})</th>
-                    {canSeeCost && <th className="py-3 px-3 text-right">HPP</th>}
-                    <th className="py-3 px-3 text-right">Eceran</th>
-                    <th className="py-3 px-3 text-right">Member</th>
-                    <th className="py-3 px-3 text-right">Instansi</th>
-                    <th className="py-3 px-3 text-right">Grosir</th>
-                    {(canManage || canAdjustStock) && <th className="py-3 px-4 text-right">Aksi</th>}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-sm">
-                  {filteredProducts.map((p) => {
-                    const branchStock = getProductBranchStock(p, activeBranch.id);
-                    const isOut = branchStock <= 0;
-                    const isLow = branchStock > 0 && branchStock <= p.minStock;
-                    const isBook = resolveProductType(p) === 'book';
-                    const hasPack = Boolean(p.packUnit && (p.packConversion || 1) > 1);
-                    return (
-                      <tr key={p.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/50 transition-colors">
+          <>
+            {canManage && (
+              <BulkSelectionBar
+                selectedCount={selectedIds.size}
+                totalSelectableCount={filteredProducts.length}
+                allOnPageSelected={allOnPageSelected}
+                itemLabel="barang"
+                deleting={bulkDeleting}
+                onSelectAllFiltered={() =>
+                  setSelectedIds(new Set(filteredProducts.map((p) => p.id)))
+                }
+                onClearSelection={() => setSelectedIds(new Set())}
+                onRequestDelete={() => setBulkDeleteOpen(true)}
+              />
+            )}
+            <div className="overflow-x-auto">
+              {filteredProducts.length === 0 ? (
+                <div className="p-10 text-center space-y-2">
+                  <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">Belum ada barang di daftar ini</p>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Tambahkan barang manual atau gunakan menu Import Excel untuk unggah katalog massal.
+                  </p>
+                </div>
+              ) : (
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                      {canManage && (
+                        <th className="py-3 pl-4 pr-2 w-10">
+                          <input
+                            type="checkbox"
+                            checked={allOnPageSelected}
+                            onChange={toggleSelectPage}
+                            aria-label="Pilih semua barang di halaman ini"
+                            className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                          />
+                        </th>
+                      )}
+                      <th className="py-3 px-4">Buku / ATK, Penerbit &amp; Rak</th>
+                      <th className="py-3 px-3 text-right">Stok ({activeBranch.code})</th>
+                      {canSeeCost && <th className="py-3 px-3 text-right">HPP</th>}
+                      <th className="py-3 px-3 text-right">Eceran</th>
+                      <th className="py-3 px-3 text-right">Member</th>
+                      <th className="py-3 px-3 text-right">Instansi</th>
+                      <th className="py-3 px-3 text-right">Grosir</th>
+                      {(canManage || canAdjustStock) && <th className="py-3 px-4 text-right">Aksi</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-sm">
+                    {paginatedProducts.map((p) => {
+                      const branchStock = getProductBranchStock(p, activeBranch.id);
+                      const isOut = branchStock <= 0;
+                      const isLow = branchStock > 0 && branchStock <= p.minStock;
+                      const isBook = resolveProductType(p) === 'book';
+                      const hasPack = Boolean(p.packUnit && (p.packConversion || 1) > 1);
+                      const isSelected = selectedIds.has(p.id);
+                      return (
+                        <tr
+                          key={p.id}
+                          className={`transition-colors ${
+                            isSelected
+                              ? 'bg-brand-50/50 dark:bg-brand-950/25'
+                              : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
+                          }`}
+                        >
+                          {canManage && (
+                            <td className="py-3 pl-4 pr-2 w-10">
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                onChange={() => toggleSelectRow(p.id)}
+                                aria-label={`Pilih ${p.name}`}
+                                className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                              />
+                            </td>
+                          )}
                         <td className="py-3 px-4">
                           <div className="flex items-center gap-2">
                             <span
@@ -942,61 +1072,76 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       </tr>
                     );
                   })}
-                </tbody>
-              </table>
-            )}
-          </div>
+                  </tbody>
+                </table>
+              )}
+            </div>
+            <TablePagination
+              totalItems={filteredProducts.length}
+              currentPage={safeCatalogPage}
+              itemLabel="barang"
+              onPageChange={setCatalogPage}
+            />
+          </>
         ) : (
-          <div className="overflow-x-auto">
-            {filteredLogs.length === 0 ? (
-              <div className="p-10 text-center text-sm text-zinc-500 dark:text-zinc-400">
-                Belum ada catatan mutasi stok.
-              </div>
-            ) : (
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                    <th className="py-3 px-4">Waktu</th>
-                    <th className="py-3 px-3">Barang</th>
-                    <th className="py-3 px-3">Jenis</th>
-                    <th className="py-3 px-3 text-right">Perubahan</th>
-                    <th className="py-3 px-3 text-right">Stok Akhir</th>
-                    <th className="py-3 px-4">Keterangan</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-sm">
-                  {filteredLogs.map((log) => (
-                    <tr key={log.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
-                      <td className="py-3 px-4 text-xs font-mono tabular-nums text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
-                        {formatDateTime(log.createdAt)}
-                      </td>
-                      <td className="py-3 px-3 font-medium text-zinc-900 dark:text-zinc-100">{log.productName}</td>
-                      <td className="py-3 px-3 text-xs text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
-                        {STOCK_LOG_LABELS[log.type]}
-                      </td>
-                      <td
-                        className={`py-3 px-3 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
-                          log.quantityChange >= 0 ? 'text-brand-700 dark:text-brand-500' : 'text-rose-600 dark:text-rose-400'
-                        }`}
-                      >
-                        {log.quantityChange > 0 ? `+${log.quantityChange}` : log.quantityChange}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
-                        {log.stockBefore} &rarr; <span className="font-semibold">{log.stockAfter}</span>
-                      </td>
-                      <td className="py-3 px-4 text-xs text-zinc-600 dark:text-zinc-400">
-                        {log.reason}{' '}
-                        <span className="text-zinc-400 dark:text-zinc-500">
-                          · {log.actorName}
-                          {log.branchName ? ` · ${log.branchName}` : ''}
-                        </span>
-                      </td>
+          <>
+            <div className="overflow-x-auto">
+              {filteredLogs.length === 0 ? (
+                <div className="p-10 text-center text-sm text-zinc-500 dark:text-zinc-400">
+                  Belum ada catatan mutasi stok.
+                </div>
+              ) : (
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                      <th className="py-3 px-4">Waktu</th>
+                      <th className="py-3 px-3">Barang</th>
+                      <th className="py-3 px-3">Jenis</th>
+                      <th className="py-3 px-3 text-right">Perubahan</th>
+                      <th className="py-3 px-3 text-right">Stok Akhir</th>
+                      <th className="py-3 px-4">Keterangan</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-sm">
+                    {paginatedLogs.map((log) => (
+                      <tr key={log.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
+                        <td className="py-3 px-4 text-xs font-mono tabular-nums text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                          {formatDateTime(log.createdAt)}
+                        </td>
+                        <td className="py-3 px-3 font-medium text-zinc-900 dark:text-zinc-100">{log.productName}</td>
+                        <td className="py-3 px-3 text-xs text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
+                          {STOCK_LOG_LABELS[log.type]}
+                        </td>
+                        <td
+                          className={`py-3 px-3 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
+                            log.quantityChange >= 0 ? 'text-brand-700 dark:text-brand-500' : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {log.quantityChange > 0 ? `+${log.quantityChange}` : log.quantityChange}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
+                          {log.stockBefore} &rarr; <span className="font-semibold">{log.stockAfter}</span>
+                        </td>
+                        <td className="py-3 px-4 text-xs text-zinc-600 dark:text-zinc-400">
+                          {log.reason}{' '}
+                          <span className="text-zinc-400 dark:text-zinc-500">
+                            · {log.actorName}
+                            {log.branchName ? ` · ${log.branchName}` : ''}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            <TablePagination
+              totalItems={filteredLogs.length}
+              currentPage={safeLogsPage}
+              itemLabel="mutasi stok"
+              onPageChange={setLogsPage}
+            />
+          </>
         )}
       </div>
 
@@ -1928,6 +2073,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </div>
         </div>
       )}
+      <BulkDeleteConfirmModal
+        open={bulkDeleteOpen}
+        count={selectedIds.size}
+        itemLabel="barang"
+        deleting={bulkDeleting}
+        onCancel={() => setBulkDeleteOpen(false)}
+        onConfirm={handleBulkDeleteProducts}
+      />
     </div>
   );
 };

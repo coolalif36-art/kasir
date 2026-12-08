@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Edit3, FileText, Plus, Search, Trash2, X } from 'lucide-react';
 import {
   Member,
@@ -7,8 +7,19 @@ import {
   StoreConfig,
 } from '../types/pos';
 import { formatNumber, formatRupiah } from '../lib/pricing';
-import { deleteMemberApi, MemberPayload, saveMemberApi } from '../lib/apiClient';
+import {
+  bulkDeleteMembersApi,
+  deleteMemberApi,
+  MemberPayload,
+  saveMemberApi,
+} from '../lib/apiClient';
 import { exportMembersReportPdf } from '../lib/pdfReports';
+import {
+  BulkDeleteConfirmModal,
+  BulkSelectionBar,
+  DEFAULT_PAGE_SIZE,
+  TablePagination,
+} from './TablePagination';
 
 interface MembersViewProps {
   store: StoreConfig;
@@ -35,6 +46,10 @@ export const MembersView: React.FC<MembersViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
 
   const [form, setForm] = useState<MemberPayload>({
     memberCode: '',
@@ -69,6 +84,70 @@ export const MembersView: React.FC<MembersViewProps> = ({
       );
     });
   }, [members, search, tierFilter]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [search, tierFilter]);
+
+  useEffect(() => {
+    const validIds = new Set(members.map((m) => m.id));
+    setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+  }, [members]);
+
+  const totalPages = Math.max(
+    1,
+    Math.ceil(filteredMembers.length / DEFAULT_PAGE_SIZE)
+  );
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedMembers = useMemo(() => {
+    const start = (safePage - 1) * DEFAULT_PAGE_SIZE;
+    return filteredMembers.slice(start, start + DEFAULT_PAGE_SIZE);
+  }, [filteredMembers, safePage]);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allOnPageSelected =
+    paginatedMembers.length > 0 &&
+    paginatedMembers.every((m) => selectedSet.has(m.id));
+  const someOnPageSelected =
+    !allOnPageSelected && paginatedMembers.some((m) => selectedSet.has(m.id));
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSelectPage = () => {
+    const pageIds = paginatedMembers.map((m) => m.id);
+    if (allOnPageSelected) {
+      const pageSet = new Set(pageIds);
+      setSelectedIds((prev) => prev.filter((id) => !pageSet.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...pageIds])));
+    }
+  };
+
+  const handleSelectAllFiltered = () => {
+    setSelectedIds(filteredMembers.map((m) => m.id));
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkDeleting(true);
+    try {
+      await bulkDeleteMembersApi(selectedIds);
+      setSelectedIds([]);
+      setBulkConfirmOpen(false);
+      await onRefreshState();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Gagal menghapus member terpilih.'
+      );
+      setBulkConfirmOpen(false);
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
 
   const openCreateModal = () => {
     setEditingMember(null);
@@ -227,6 +306,19 @@ export const MembersView: React.FC<MembersViewProps> = ({
           </div>
         </div>
 
+        {canManage && (
+          <BulkSelectionBar
+            selectedCount={selectedIds.length}
+            totalSelectableCount={filteredMembers.length}
+            allOnPageSelected={allOnPageSelected}
+            itemLabel="member"
+            deleting={bulkDeleting}
+            onSelectAllFiltered={handleSelectAllFiltered}
+            onClearSelection={() => setSelectedIds([])}
+            onRequestDelete={() => setBulkConfirmOpen(true)}
+          />
+        )}
+
         <div className="overflow-x-auto">
           {filteredMembers.length === 0 ? (
             <div className="p-10 text-center text-sm text-zinc-500 dark:text-zinc-400">
@@ -236,6 +328,20 @@ export const MembersView: React.FC<MembersViewProps> = ({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                  {canManage && (
+                    <th className="py-3 pl-4 pr-2 w-10">
+                      <input
+                        type="checkbox"
+                        aria-label="Pilih semua member di halaman ini"
+                        checked={allOnPageSelected}
+                        ref={(el) => {
+                          if (el) el.indeterminate = someOnPageSelected;
+                        }}
+                        onChange={toggleSelectPage}
+                        className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                      />
+                    </th>
+                  )}
                   <th className="py-3 px-4">Member &amp; Kontak</th>
                   <th className="py-3 px-3">Level</th>
                   <th className="py-3 px-3 text-right">Poin</th>
@@ -246,71 +352,100 @@ export const MembersView: React.FC<MembersViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-sm">
-                {filteredMembers.map((m) => (
-                  <tr key={m.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
-                    <td className="py-3 px-4">
-                      <div className="font-medium text-zinc-900 dark:text-zinc-100">{m.name}</div>
-                      <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-                        <span className="font-mono">{m.memberCode}</span>
-                        {m.phone && (
-                          <>
-                            <span aria-hidden="true"> · </span>
-                            <span className="font-mono">{m.phone}</span>
-                          </>
-                        )}
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 whitespace-nowrap">
-                      <span
-                        className={`text-xs font-semibold ${
-                          m.tier === 'platinum'
-                            ? 'text-brand-700 dark:text-brand-500'
-                            : m.tier === 'gold'
-                              ? 'text-amber-600 dark:text-amber-400'
-                              : m.tier === 'silver'
-                                ? 'text-zinc-800 dark:text-zinc-200'
-                                : 'text-zinc-500 dark:text-zinc-400'
-                        }`}
-                      >
-                        {MEMBER_TIER_LABELS[m.tier]}
-                      </span>
-                    </td>
-                    <td className="py-3 px-3 text-right font-mono font-medium tabular-nums">
-                      {formatNumber(m.points)}
-                    </td>
-                    <td className="py-3 px-3 text-right font-mono tabular-nums">
-                      {formatRupiah(m.totalSpent)}
-                    </td>
-                    <td className="py-3 px-3 text-right font-mono tabular-nums text-zinc-600 dark:text-zinc-400">
-                      {formatNumber(m.transactionCount)}x
-                    </td>
-                    <td className="py-3 px-3 text-xs text-zinc-600 dark:text-zinc-400">{getNextTierInfo(m)}</td>
-                    {canManage && (
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(m)}
-                            className="p-1.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-md cursor-pointer"
-                          >
-                            <Edit3 className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(m.id)}
-                            className="p-1.5 text-zinc-400 dark:text-zinc-500 hover:text-red-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                {paginatedMembers.map((m) => {
+                  const isSelected = selectedSet.has(m.id);
+                  return (
+                    <tr
+                      key={m.id}
+                      className={
+                        isSelected
+                          ? 'bg-rose-50/50 dark:bg-rose-950/20'
+                          : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
+                      }
+                    >
+                      {canManage && (
+                        <td className="py-3 pl-4 pr-2 w-10">
+                          <input
+                            type="checkbox"
+                            aria-label={`Pilih member ${m.name}`}
+                            checked={isSelected}
+                            onChange={() => toggleSelectOne(m.id)}
+                            className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                          />
+                        </td>
+                      )}
+                      <td className="py-3 px-4">
+                        <div className="font-medium text-zinc-900 dark:text-zinc-100">{m.name}</div>
+                        <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                          <span className="font-mono">{m.memberCode}</span>
+                          {m.phone && (
+                            <>
+                              <span aria-hidden="true"> · </span>
+                              <span className="font-mono">{m.phone}</span>
+                            </>
+                          )}
                         </div>
                       </td>
-                    )}
-                  </tr>
-                ))}
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span
+                          className={`text-xs font-semibold ${
+                            m.tier === 'platinum'
+                              ? 'text-brand-700 dark:text-brand-500'
+                              : m.tier === 'gold'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : m.tier === 'silver'
+                                  ? 'text-zinc-800 dark:text-zinc-200'
+                                  : 'text-zinc-500 dark:text-zinc-400'
+                          }`}
+                        >
+                          {MEMBER_TIER_LABELS[m.tier]}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono font-medium tabular-nums">
+                        {formatNumber(m.points)}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono tabular-nums">
+                        {formatRupiah(m.totalSpent)}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono tabular-nums text-zinc-600 dark:text-zinc-400">
+                        {formatNumber(m.transactionCount)}x
+                      </td>
+                      <td className="py-3 px-3 text-xs text-zinc-600 dark:text-zinc-400">{getNextTierInfo(m)}</td>
+                      {canManage && (
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(m)}
+                              className="p-1.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-md cursor-pointer"
+                            >
+                              <Edit3 className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(m.id)}
+                              className="p-1.5 text-zinc-400 dark:text-zinc-500 hover:text-red-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}
         </div>
+
+        <TablePagination
+          totalItems={filteredMembers.length}
+          currentPage={safePage}
+          pageSize={DEFAULT_PAGE_SIZE}
+          itemLabel="member"
+          onPageChange={setCurrentPage}
+        />
       </div>
 
       {/* Add / Edit Member Modal */}
@@ -451,6 +586,15 @@ export const MembersView: React.FC<MembersViewProps> = ({
           </div>
         </div>
       )}
+      <BulkDeleteConfirmModal
+        open={bulkConfirmOpen}
+        count={selectedIds.length}
+        itemLabel="member"
+        description={`Sebanyak ${formatNumber(selectedIds.length)} member yang dipilih akan dihapus permanen dari sistem loyalitas.`}
+        deleting={bulkDeleting}
+        onCancel={() => setBulkConfirmOpen(false)}
+        onConfirm={handleBulkDelete}
+      />
     </div>
   );
 };
