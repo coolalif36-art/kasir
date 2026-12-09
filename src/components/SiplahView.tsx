@@ -34,6 +34,10 @@ import {
 } from '../lib/apiClient';
 import { exportSiplahInvoicePdf, terbilangRupiah } from '../lib/siplahPdf';
 import {
+  ParsedSiplahGoodsItem,
+  parseSiplahPdfFile,
+} from '../lib/siplahPdfImporter';
+import {
   BulkDeleteConfirmModal,
   BulkSelectionBar,
   DEFAULT_PAGE_SIZE,
@@ -240,9 +244,17 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
 
   // Product picker inside modal
   const [productQuery, setProductQuery] = useState('');
+  const [productPickerOpen, setProductPickerOpen] = useState(false);
+  const [importingFile, setImportingFile] = useState(false);
   const importPoFileRef = useRef<HTMLInputElement | null>(null);
 
-  const activeProducts = useMemo(() => products.filter((p) => p.active), [products]);
+  const activeProducts = useMemo(
+    () =>
+      products
+        .filter((p) => p.active)
+        .sort((a, b) => a.name.localeCompare(b.name, 'id')),
+    [products]
+  );
   const activeBranches = useMemo(() => branches.filter((b) => b.active), [branches]);
 
   const filteredOrders = useMemo(() => {
@@ -345,19 +357,28 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
       .slice(0, 10);
   }, [activeProducts, productQuery]);
 
-  const openCreateModal = (prefillPos?: DraftPoRow[], prefillSchool?: string) => {
+  const openCreateModal = (prefill?: {
+    pos?: DraftPoRow[];
+    school?: string;
+    marketplace?: SiplahMarketplace;
+    invoiceDate?: string;
+    goods?: DraftGoodsRow[];
+  }) => {
     const savedSig = readSavedSignatures();
     setEditingOrder(null);
     setFormBranchId(activeBranch.id);
     setFormInvoiceNumber(generateSiplahInvoiceNo(store.name, siplahOrders.length + 1));
-    setFormInvoiceDate(new Date().toISOString().slice(0, 10));
-    setFormMarketplace('SIPLah Blibli');
-    setFormSchoolName(prefillSchool || '');
-    setFormSchoolMemberId('');
+    setFormInvoiceDate(prefill?.invoiceDate || new Date().toISOString().slice(0, 10));
+    setFormMarketplace(prefill?.marketplace || 'SIPLah Blibli');
+    setFormSchoolName(prefill?.school || '');
+    const matchedMember = prefill?.school
+      ? members.find((m) => m.name.toLowerCase() === prefill.school?.toLowerCase())
+      : undefined;
+    setFormSchoolMemberId(matchedMember?.id || '');
     setFormStatus('sent');
     setFormPoEntries(
-      prefillPos && prefillPos.length > 0
-        ? prefillPos
+      prefill?.pos && prefill.pos.length > 0
+        ? prefill.pos
         : [
             {
               id: makeLocalId('po'),
@@ -370,12 +391,13 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
           ]
     );
     setFormServicePpn(0);
-    setFormGoodsItems([]);
+    setFormGoodsItems(prefill?.goods && prefill.goods.length > 0 ? prefill.goods : []);
     setFormGoodsPpn(0);
     setFormMarketingName(savedSig.marketing);
     setFormAccountingName(savedSig.accounting);
     setFormNotes('');
     setProductQuery('');
+    setProductPickerOpen(false);
     setFormError(null);
     setModalOpen(true);
   };
@@ -418,6 +440,7 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
     setFormAccountingName(order.accountingName);
     setFormNotes(order.notes || '');
     setProductQuery('');
+    setProductPickerOpen(false);
     setFormError(null);
     setModalOpen(true);
   };
@@ -484,80 +507,178 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
     ]);
   };
 
+  const mapParsedPdfGoodsToDraft = (items: ParsedSiplahGoodsItem[]): DraftGoodsRow[] =>
+    items.map((item) => {
+      const prod = item.matchedProduct;
+      if (prod) {
+        const isPackUnit =
+          Boolean(prod.packUnit && prod.packConversion && prod.packConversion > 1) &&
+          item.unit.toLowerCase() === (prod.packUnit || '').toLowerCase();
+        const masterBasePrice = prod.priceGold > 0 ? prod.priceGold : prod.priceRetail;
+        const masterPrice = isPackUnit
+          ? masterBasePrice * (prod.packConversion || 1)
+          : masterBasePrice;
+        return {
+          id: makeLocalId('gd'),
+          productId: prod.id,
+          sku: prod.sku,
+          name: prod.name,
+          qty: item.qty,
+          unit: isPackUnit
+            ? (prod.packUnit || item.unit).toUpperCase()
+            : (prod.unit || item.unit || 'PCS').toUpperCase(),
+          baseQtyMultiplier: isPackUnit ? prod.packConversion || 1 : 1,
+          unitPrice: item.unitPrice > 0 ? item.unitPrice : masterPrice,
+          deductStock: true,
+        };
+      }
+      return {
+        id: makeLocalId('gd'),
+        name: item.name,
+        qty: item.qty,
+        unit: item.unit || 'PCS',
+        baseQtyMultiplier: 1,
+        unitPrice: item.unitPrice,
+        deductStock: false,
+      };
+    });
+
+  const linkGoodsRowToMasterProduct = (rowId: string, productId: string) => {
+    const prod = activeProducts.find((p) => p.id === productId);
+    if (!prod) return;
+    const masterPrice = prod.priceGold > 0 ? prod.priceGold : prod.priceRetail;
+    setFormGoodsItems((prev) =>
+      prev.map((row) => {
+        if (row.id !== rowId) return row;
+        const isPackUnit =
+          Boolean(prod.packUnit && prod.packConversion && prod.packConversion > 1) &&
+          row.unit.toLowerCase() === (prod.packUnit || '').toLowerCase();
+        const conv = isPackUnit ? prod.packConversion || 1 : 1;
+        return {
+          ...row,
+          productId: prod.id,
+          sku: prod.sku,
+          name: prod.name,
+          unit: (isPackUnit ? prod.packUnit || prod.unit : prod.unit || 'PCS').toUpperCase(),
+          baseQtyMultiplier: conv,
+          unitPrice: row.unitPrice > 0 ? row.unitPrice : masterPrice * conv,
+          deductStock: true,
+        };
+      })
+    );
+  };
+
   const handleImportPoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const fileList = Array.from(e.target.files || []);
+    if (fileList.length === 0) return;
+    setImportingFile(true);
     setNotice(null);
     setFormError(null);
     try {
-      let matrix: unknown[][] = [];
-      if (file.name.toLowerCase().endsWith('.csv')) {
-        const text = await file.text();
-        matrix = parseCsvLines(text);
-      } else {
-        matrix = await readSheet(file);
-      }
-
-      if (matrix.length < 2) {
-        throw new Error('File Excel/CSV kosong atau tidak memiliki baris data PO.');
-      }
-
-      const headers = matrix[0].map((h) => String(h ?? '').toLowerCase().trim());
-      const findCol = (keywords: string[]) =>
-        headers.findIndex((h) => keywords.some((kw) => h.includes(kw)));
-
-      const poCol = findCol(['po', 'order', 'pesanan', 'kode', 'invoice', 'keterangan', 'nomor']);
-      const schoolCol = findCol(['sekolah', 'satdik', 'instansi', 'pembeli', 'kepada', 'npsn']);
-      const totalCol = findCol(['total', 'nominal', 'nilai', 'tagihan', 'bruto', 'invoice']);
-      const netCol = findCol(['terima', 'cair', 'netto', 'net', 'diterima', 'bayar']);
-      const picCol = findCol(['pic', 'sales', 'marketing', 'petugas']);
-
       const savedSig = readSavedSignatures();
       const defaultPic = savedSig.defaultPic || operatorName.split(' ')[0]?.toUpperCase() || '';
 
       let detectedSchool = '';
+      let detectedMarketplace: SiplahMarketplace | undefined;
+      let detectedDate: string | undefined;
       const importedPos: DraftPoRow[] = [];
+      const importedPdfGoods: ParsedSiplahGoodsItem[] = [];
+      const errors: string[] = [];
 
-      for (let r = 1; r < matrix.length; r += 1) {
-        const row = matrix[r];
-        if (!row || row.every((c) => !String(c ?? '').trim())) continue;
+      for (const file of fileList) {
+        const lowerName = file.name.toLowerCase();
 
-        const ket =
-          poCol >= 0
-            ? String(row[poCol] ?? '').trim()
-            : String(row[0] ?? '').trim();
-        const invAmt =
-          totalCol >= 0
-            ? parseNumericCell(row[totalCol])
-            : parseNumericCell(row[1]);
-        const recAmt =
-          netCol >= 0 ? parseNumericCell(row[netCol]) : invAmt;
-        const pic =
-          picCol >= 0 && String(row[picCol] ?? '').trim()
-            ? String(row[picCol]).trim().toUpperCase()
-            : defaultPic;
-
-        if (!detectedSchool && schoolCol >= 0 && String(row[schoolCol] ?? '').trim()) {
-          detectedSchool = String(row[schoolCol]).trim();
+        if (lowerName.endsWith('.pdf')) {
+          try {
+            const parsed = await parseSiplahPdfFile(file, activeProducts, defaultPic);
+            if (!detectedSchool && parsed.schoolName) detectedSchool = parsed.schoolName;
+            if (!detectedMarketplace && parsed.marketplace) detectedMarketplace = parsed.marketplace;
+            if (!detectedDate && parsed.invoiceDate) detectedDate = parsed.invoiceDate;
+            for (const po of parsed.poEntries) {
+              importedPos.push({
+                id: makeLocalId('po'),
+                keterangan: po.keterangan,
+                serviceFeePercent: po.serviceFeePercent,
+                invoiceAmount: po.invoiceAmount,
+                receivedAmount: po.receivedAmount,
+                picName: po.picName || defaultPic,
+              });
+            }
+            if (parsed.goodsItems.length > 0) {
+              importedPdfGoods.push(...parsed.goodsItems);
+            }
+          } catch (pdfErr) {
+            errors.push(
+              pdfErr instanceof Error ? pdfErr.message : `Gagal membaca PDF ${file.name}.`
+            );
+          }
+          continue;
         }
 
-        if (ket || invAmt > 0 || recAmt > 0) {
-          importedPos.push({
-            id: makeLocalId('po'),
-            keterangan: ket || `PO-${r}`,
-            serviceFeePercent: 5,
-            invoiceAmount: invAmt || recAmt,
-            receivedAmount: recAmt || invAmt,
-            picName: pic,
-          });
+        // Excel / CSV parsing
+        let matrix: unknown[][] = [];
+        if (lowerName.endsWith('.csv')) {
+          const text = await file.text();
+          matrix = parseCsvLines(text);
+        } else {
+          matrix = await readSheet(file);
+        }
+
+        if (matrix.length < 2) {
+          errors.push(`File ${file.name} kosong atau tidak memiliki baris data PO.`);
+          continue;
+        }
+
+        const headers = matrix[0].map((h) => String(h ?? '').toLowerCase().trim());
+        const findCol = (keywords: string[]) =>
+          headers.findIndex((h) => keywords.some((kw) => h.includes(kw)));
+
+        const poCol = findCol(['po', 'order', 'pesanan', 'kode', 'invoice', 'keterangan', 'nomor']);
+        const schoolCol = findCol(['sekolah', 'satdik', 'instansi', 'pembeli', 'kepada', 'npsn']);
+        const totalCol = findCol(['total', 'nominal', 'nilai', 'tagihan', 'bruto', 'invoice']);
+        const netCol = findCol(['terima', 'cair', 'netto', 'net', 'diterima', 'bayar']);
+        const picCol = findCol(['pic', 'sales', 'marketing', 'petugas']);
+
+        for (let r = 1; r < matrix.length; r += 1) {
+          const row = matrix[r];
+          if (!row || row.every((c) => !String(c ?? '').trim())) continue;
+
+          const ket =
+            poCol >= 0 ? String(row[poCol] ?? '').trim() : String(row[0] ?? '').trim();
+          const invAmt =
+            totalCol >= 0 ? parseNumericCell(row[totalCol]) : parseNumericCell(row[1]);
+          const recAmt = netCol >= 0 ? parseNumericCell(row[netCol]) : invAmt;
+          const pic =
+            picCol >= 0 && String(row[picCol] ?? '').trim()
+              ? String(row[picCol]).trim().toUpperCase()
+              : defaultPic;
+
+          if (!detectedSchool && schoolCol >= 0 && String(row[schoolCol] ?? '').trim()) {
+            detectedSchool = String(row[schoolCol]).trim();
+          }
+
+          if (ket || invAmt > 0 || recAmt > 0) {
+            importedPos.push({
+              id: makeLocalId('po'),
+              keterangan: ket || `PO-${r}`,
+              serviceFeePercent: 5,
+              invoiceAmount: invAmt || recAmt,
+              receivedAmount: recAmt || invAmt,
+              picName: pic,
+            });
+          }
         }
       }
 
       if (importedPos.length === 0) {
         throw new Error(
-          'Tidak ditemukan baris PO yang valid. Pastikan file memiliki kolom Nomor PO / Keterangan dan Nominal.'
+          errors[0] ||
+            'Tidak ditemukan data PO yang valid. Pastikan file PDF asli dari SIPLah atau Excel/CSV memiliki Nomor PO & Nominal.'
         );
       }
+
+      const mappedGoods = mapParsedPdfGoodsToDraft(importedPdfGoods);
+      const matchedCount = mappedGoods.filter((g) => Boolean(g.productId)).length;
 
       if (modalOpen) {
         setFormPoEntries((prev) => {
@@ -569,13 +690,32 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
         if (!formSchoolName.trim() && detectedSchool) {
           setFormSchoolName(detectedSchool);
         }
+        if (detectedMarketplace) {
+          setFormMarketplace(detectedMarketplace);
+        }
+        if (mappedGoods.length > 0) {
+          setFormGoodsItems((prev) => [...prev, ...mappedGoods]);
+        }
       } else {
-        openCreateModal(importedPos, detectedSchool);
+        openCreateModal({
+          pos: importedPos,
+          school: detectedSchool,
+          marketplace: detectedMarketplace,
+          invoiceDate: detectedDate,
+          goods: mappedGoods,
+        });
       }
+
+      const fileSummary =
+        fileList.length === 1 ? fileList[0].name : `${fileList.length} file`;
+      const goodsHint =
+        mappedGoods.length > 0
+          ? ` ${mappedGoods.length} barang otomatis terisi (${matchedCount} cocok Master Data & siap potong stok saat disimpan).`
+          : ' Pilih barang dari Master Data di bagian Invoice Barang agar stok otomatis terpotong.';
 
       setNotice({
         type: 'ok',
-        text: `Berhasil mengimpor ${importedPos.length} baris PO dari ${file.name}. Silakan pilih barang orderan toko lalu simpan.`,
+        text: `Berhasil mengimpor ${importedPos.length} baris PO dari ${fileSummary}.${goodsHint}`,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal membaca file ekspor SIPLah.';
@@ -585,6 +725,7 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
         setNotice({ type: 'err', text: msg });
       }
     } finally {
+      setImportingFile(false);
       if (importPoFileRef.current) importPoFileRef.current.value = '';
     }
   };
@@ -715,11 +856,12 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Hidden PO Excel/CSV file input */}
+      {/* Hidden PO PDF / Excel / CSV file input (supports multi-PDF selection) */}
       <input
         ref={importPoFileRef}
         type="file"
-        accept=".xlsx,.csv"
+        accept=".pdf,.xlsx,.xls,.csv"
+        multiple
         onChange={handleImportPoFile}
         className="hidden"
       />
@@ -731,7 +873,7 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
             Transaksi &amp; Penyelesaian SIPLah
           </h1>
           <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
-            Kelola PO SIPLah sekolah, hitung Jasa SIPLah &amp; pengembalian dana, potong stok barang langsung dari katalog toko, dan cetak invoice resmi PDF.
+            Impor PO dari Invoice PDF/Excel SIPLah, hitung Jasa SIPLah &amp; pengembalian dana, potong stok barang langsung dari katalog toko, dan cetak invoice resmi PDF.
           </p>
         </div>
 
@@ -740,11 +882,12 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
             <>
               <button
                 type="button"
+                disabled={importingFile}
                 onClick={() => importPoFileRef.current?.click()}
-                className="inline-flex items-center gap-2 rounded-xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-3.5 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800/60 whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center gap-2 rounded-xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-3.5 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800/60 whitespace-nowrap cursor-pointer disabled:opacity-60"
               >
                 <Upload className="h-3.5 w-3.5 text-brand-700 dark:text-brand-500" />
-                Impor PO (Excel/CSV)
+                {importingFile ? 'Membaca File...' : 'Impor PO (PDF / Excel)'}
               </button>
               <button
                 type="button"
@@ -1224,11 +1367,12 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
+                      disabled={importingFile}
                       onClick={() => importPoFileRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-60"
                     >
                       <Upload className="w-3.5 h-3.5" />
-                      Impor Excel/CSV
+                      {importingFile ? 'Membaca...' : 'Impor PDF / Excel PO'}
                     </button>
                     <button
                       type="button"
@@ -1419,31 +1563,56 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                       Pilih barang dari katalog toko agar stok cabang otomatis berkurang, atau tambahkan baris jasa manual (Print, Scan, FC Soal).
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={addManualGoodsRow}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Tambah Jasa / Item Manual
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {formGoodsItems.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setFormGoodsItems([])}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-zinc-500 hover:text-rose-600 border border-zinc-200 dark:border-zinc-700 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
+                      >
+                        Kosongkan
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={addManualGoodsRow}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Tambah Jasa / Item Manual
+                    </button>
+                  </div>
                 </div>
 
-                {/* Live Store Product Search Picker */}
+                {/* Live Store Product Search Picker (Master Data) */}
                 <div className="relative">
                   <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
                     value={productQuery}
-                    onChange={(e) => setProductQuery(e.target.value)}
-                    placeholder="Cari & pilih barang dari Data Toko (ketik nama barang, SKU, atau ISBN/barcode)..."
+                    onFocus={() => setProductPickerOpen(true)}
+                    onBlur={() => {
+                      window.setTimeout(() => setProductPickerOpen(false), 160);
+                    }}
+                    onChange={(e) => {
+                      setProductQuery(e.target.value);
+                      setProductPickerOpen(true);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && matchedProducts.length > 0) {
+                        e.preventDefault();
+                        addProductToGoods(matchedProducts[0]);
+                        setProductPickerOpen(false);
+                      }
+                    }}
+                    placeholder="Klik atau ketik nama barang / SKU / barcode dari Master Data (satuan, harga & potong stok otomatis)..."
                     className="w-full pl-9 pr-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-xl focus:outline-none focus:border-brand-600"
                   />
-                  {productQuery.trim().length > 0 && (
-                    <div className="absolute left-0 right-0 top-full mt-1 z-20 max-h-56 overflow-y-auto rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#121620] shadow-lg divide-y divide-zinc-100 dark:divide-zinc-800">
+                  {productPickerOpen && (
+                    <div className="absolute left-0 right-0 top-full mt-1 z-20 max-h-60 overflow-y-auto rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#121620] shadow-lg divide-y divide-zinc-100 dark:divide-zinc-800">
                       {matchedProducts.length === 0 ? (
                         <div className="px-3.5 py-3 text-xs text-zinc-500">
-                          Barang tidak ditemukan di katalog toko. Gunakan tombol &ldquo;Tambah Jasa / Item Manual&rdquo; jika ini jasa fotokopi/print.
+                          Barang tidak ditemukan di Master Data. Gunakan tombol &ldquo;Tambah Jasa / Item Manual&rdquo; jika ini jasa fotokopi/print.
                         </div>
                       ) : (
                         matchedProducts.map((p) => {
@@ -1453,7 +1622,11 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                             <button
                               key={p.id}
                               type="button"
-                              onClick={() => addProductToGoods(p)}
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                addProductToGoods(p);
+                                setProductPickerOpen(false);
+                              }}
                               className="w-full px-3.5 py-2 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800/70 flex items-center justify-between gap-3 cursor-pointer"
                             >
                               <div className="min-w-0">
@@ -1461,7 +1634,7 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                                   {p.name}
                                 </div>
                                 <div className="text-[11px] text-zinc-500 font-mono">
-                                  {p.sku} · Stok: {formatNumber(branchStock)} {p.unit}
+                                  {p.sku} · Stok Cabang: {formatNumber(branchStock)} {p.unit}
                                 </div>
                               </div>
                               <div className="text-right shrink-0 font-mono text-xs font-semibold text-brand-700 dark:text-brand-400">
@@ -1503,6 +1676,17 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                           const availStock = linkedProd
                             ? getProductBranchStock(linkedProd, formBranchId)
                             : null;
+                          const neededBaseQty =
+                            (Number(item.qty) || 0) * (Number(item.baseQtyMultiplier) || 1);
+                          const projectedStock =
+                            availStock !== null && item.deductStock
+                              ? availStock - neededBaseQty
+                              : availStock;
+                          const isInsufficient =
+                            availStock !== null &&
+                            item.deductStock &&
+                            !editingOrder &&
+                            neededBaseQty > availStock;
                           const subtotal = Math.round(
                             (Number(item.qty) || 0) * (Number(item.unitPrice) || 0)
                           );
@@ -1527,13 +1711,43 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                                   placeholder="Nama barang atau jasa (mis. PRINT COPY)"
                                   className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
                                 />
-                                {linkedProd && (
-                                  <div className="mt-0.5 text-[10px] text-zinc-500 font-mono flex items-center gap-1">
-                                    <Package className="w-3 h-3 text-brand-600" />
+                                {linkedProd ? (
+                                  <div
+                                    className={`mt-0.5 text-[10px] font-mono flex flex-wrap items-center gap-1.5 ${
+                                      isInsufficient
+                                        ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                                        : 'text-zinc-500 dark:text-zinc-400'
+                                    }`}
+                                  >
+                                    <Package className="w-3 h-3 text-brand-600 shrink-0" />
                                     <span>
-                                      SKU {linkedProd.sku} · Sisa stok: {formatNumber(availStock ?? 0)}{' '}
-                                      {linkedProd.unit}
+                                      {linkedProd.sku} · Stok: {formatNumber(availStock ?? 0)}
+                                      {item.deductStock && !editingOrder
+                                        ? ` → Sisa: ${formatNumber(projectedStock ?? 0)} ${linkedProd.unit}`
+                                        : ` ${linkedProd.unit}`}
+                                      {isInsufficient ? ' (Stok tidak cukup!)' : ''}
                                     </span>
+                                  </div>
+                                ) : (
+                                  <div className="mt-1">
+                                    <select
+                                      value=""
+                                      onChange={(e) => {
+                                        if (e.target.value) {
+                                          linkGoodsRowToMasterProduct(item.id, e.target.value);
+                                        }
+                                      }}
+                                      className="w-full max-w-xs px-2 py-1 text-[11px] bg-zinc-50 dark:bg-zinc-900 border border-dashed border-zinc-300 dark:border-zinc-700 rounded-md text-zinc-600 dark:text-zinc-400 focus:outline-none focus:border-brand-600"
+                                    >
+                                      <option value="">
+                                        Hubungkan ke Master Data (potong stok otomatis)...
+                                      </option>
+                                      {activeProducts.map((p) => (
+                                        <option key={p.id} value={p.id}>
+                                          {p.name} — Stok: {formatNumber(getProductBranchStock(p, formBranchId))} {p.unit}
+                                        </option>
+                                      ))}
+                                    </select>
                                   </div>
                                 )}
                               </td>
@@ -1633,7 +1847,7 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                               </td>
                               <td className="py-2 px-2 text-center">
                                 {linkedProd ? (
-                                  <label className="inline-flex items-center gap-1 cursor-pointer text-[11px] text-brand-700 dark:text-brand-400 font-medium">
+                                  <label className="inline-flex items-center gap-1 cursor-pointer text-[11px] text-brand-700 dark:text-brand-400 font-medium font-mono">
                                     <input
                                       type="checkbox"
                                       checked={item.deductStock}
@@ -1648,10 +1862,12 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                                       }
                                       className="h-3.5 w-3.5 rounded border-zinc-300 text-brand-700"
                                     />
-                                    <span>Out</span>
+                                    <span>
+                                      {item.deductStock ? `-${formatNumber(neededBaseQty)}` : 'Off'}
+                                    </span>
                                   </label>
                                 ) : (
-                                  <span className="text-[11px] text-zinc-400">Jasa</span>
+                                  <span className="text-[11px] text-zinc-400">Non-Stok</span>
                                 )}
                               </td>
                               <td className="py-1.5 px-2 text-center">
