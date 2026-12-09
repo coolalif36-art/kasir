@@ -37,6 +37,11 @@ import {
   SalesReturnItem,
   SalesReturnRecord,
   SalesReturnType,
+  SiplahGoodsItem,
+  SiplahMarketplace,
+  SiplahOrderRecord,
+  SiplahOrderStatus,
+  SiplahPoEntry,
   StockLogRecord,
   StockOpnameItem,
   StockOpnameRecord,
@@ -91,6 +96,7 @@ interface PosDatabase {
   salesReturns: SalesReturnRecord[];
   distributorReturns: DistributorReturnRecord[];
   bundles: BundlePromoRecord[];
+  siplahOrders: SiplahOrderRecord[];
   auditLogs: import('../types/pos').AuditLogRecord[];
 }
 
@@ -461,6 +467,7 @@ function createEmptyDb(): PosDatabase {
     salesReturns: [],
     distributorReturns: [],
     bundles: [],
+    siplahOrders: [],
     auditLogs: [],
   };
 }
@@ -540,6 +547,7 @@ function hydratePosDatabase(parsed?: Partial<PosDatabase> | null): PosDatabase {
     salesReturns: Array.isArray(parsed.salesReturns) ? parsed.salesReturns : [],
     distributorReturns: Array.isArray(parsed.distributorReturns) ? parsed.distributorReturns : [],
     bundles: Array.isArray(parsed.bundles) ? parsed.bundles : [],
+    siplahOrders: Array.isArray(parsed.siplahOrders) ? parsed.siplahOrders : [],
     auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
   };
 }
@@ -891,6 +899,9 @@ function buildBootstrapForUser(db: PosDatabase, user: StoredUser): BootstrapPayl
           : db.distributorReturns
         : [],
     bundles: db.bundles,
+    siplahOrders: lockedBranchId
+      ? db.siplahOrders.filter((s) => s.branchId === lockedBranchId)
+      : db.siplahOrders,
     auditLogs: canAudit
       ? lockedBranchId
         ? db.auditLogs.filter((a) => !a.branchId || a.branchId === lockedBranchId)
@@ -978,6 +989,9 @@ function applyBackupPayloadToDb(
     ? (payload.distributorReturns as DistributorReturnRecord[])
     : [];
   db.bundles = Array.isArray(payload.bundles) ? (payload.bundles as BundlePromoRecord[]) : [];
+  db.siplahOrders = Array.isArray(payload.siplahOrders)
+    ? (payload.siplahOrders as SiplahOrderRecord[])
+    : [];
   db.auditLogs = Array.isArray(payload.auditLogs)
     ? (payload.auditLogs as import('../types/pos').AuditLogRecord[])
     : [];
@@ -3907,6 +3921,427 @@ export async function deleteBundleApi(id: string): Promise<void> {
   await persistDb(db);
 }
 
+export interface SiplahOrderPayload {
+  branchId?: string;
+  invoiceNumber: string;
+  invoiceDate: string;
+  marketplace: SiplahMarketplace;
+  schoolName: string;
+  schoolMemberId?: string;
+  poEntries: Array<{
+    id?: string;
+    keterangan: string;
+    serviceFeePercent: number;
+    invoiceAmount: number;
+    receivedAmount: number;
+    picName: string;
+  }>;
+  servicePpn?: number;
+  goodsItems: Array<{
+    id?: string;
+    productId?: string;
+    sku?: string;
+    name: string;
+    qty: number;
+    unit: string;
+    baseQtyMultiplier?: number;
+    unitPrice: number;
+    deductStock?: boolean;
+  }>;
+  goodsPpn?: number;
+  marketingName: string;
+  accountingName: string;
+  notes?: string;
+  status?: SiplahOrderStatus;
+}
+
+function returnSiplahOrderStock(
+  db: PosDatabase,
+  user: StoredUser,
+  order: SiplahOrderRecord,
+  reasonLabel: string
+): void {
+  if (!order.stockDeducted) return;
+  const now = new Date().toISOString();
+  for (const item of order.goodsItems) {
+    if (!item.productId || !item.deductStock) continue;
+    const prod = db.products.find((p) => p.id === item.productId);
+    if (!prod) continue;
+    const units = Math.max(1, Math.round(item.qty * (item.baseQtyMultiplier || 1)));
+    const before = getBranchStock(db, prod, order.branchId);
+    const after = before + units;
+    setBranchStock(db, prod, order.branchId, after);
+    prod.updatedAt = now;
+    db.stockLogs.unshift({
+      id: genId('slg'),
+      branchId: order.branchId,
+      branchName: order.branchName,
+      productId: prod.id,
+      productName: prod.name,
+      type: 'void_return',
+      quantityChange: units,
+      stockBefore: before,
+      stockAfter: after,
+      reason: `${reasonLabel} — SIPLah ${order.schoolName}`,
+      referenceId: order.invoiceNumber,
+      actorId: user.id,
+      actorName: user.displayName,
+      createdAt: now,
+    });
+  }
+  order.stockDeducted = false;
+}
+
+function deductSiplahOrderStock(
+  db: PosDatabase,
+  user: StoredUser,
+  branch: BranchRecord,
+  invoiceNumber: string,
+  schoolName: string,
+  goodsItems: SiplahGoodsItem[]
+): void {
+  const now = new Date().toISOString();
+  // First validate stock availability for all linked items
+  const neededByProduct = new Map<string, { prod: Product; units: number }>();
+  for (const item of goodsItems) {
+    if (!item.productId || !item.deductStock) continue;
+    const prod = db.products.find((p) => p.id === item.productId);
+    if (!prod) continue;
+    const units = Math.max(1, Math.round(item.qty * (item.baseQtyMultiplier || 1)));
+    const existing = neededByProduct.get(prod.id);
+    if (existing) {
+      existing.units += units;
+    } else {
+      neededByProduct.set(prod.id, { prod, units });
+    }
+  }
+
+  for (const { prod, units } of neededByProduct.values()) {
+    const avail = getBranchStock(db, prod, branch.id);
+    if (avail < units) {
+      throw new Error(
+        `Stok "${prod.name}" di ${branch.name} tidak mencukupi (tersedia ${avail} ${prod.unit}, dibutuhkan ${units} ${prod.unit}).`
+      );
+    }
+  }
+
+  // Deduct stock & record mutation logs
+  for (const item of goodsItems) {
+    if (!item.productId || !item.deductStock) continue;
+    const prod = db.products.find((p) => p.id === item.productId);
+    if (!prod) continue;
+    const units = Math.max(1, Math.round(item.qty * (item.baseQtyMultiplier || 1)));
+    const before = getBranchStock(db, prod, branch.id);
+    const after = Math.max(0, before - units);
+    setBranchStock(db, prod, branch.id, after);
+    prod.updatedAt = now;
+    db.stockLogs.unshift({
+      id: genId('slg'),
+      branchId: branch.id,
+      branchName: branch.name,
+      productId: prod.id,
+      productName: prod.name,
+      type: 'sale',
+      quantityChange: -units,
+      stockBefore: before,
+      stockAfter: after,
+      reason: `Barang keluar SIPLah — ${schoolName} (${item.qty} ${item.unit})`,
+      referenceId: invoiceNumber,
+      actorId: user.id,
+      actorName: user.displayName,
+      createdAt: now,
+    });
+  }
+}
+
+export async function saveSiplahOrderApi(
+  payload: SiplahOrderPayload,
+  id?: string
+): Promise<{ order: SiplahOrderRecord }> {
+  const { db, user } = await requireActiveContext(false);
+  if (!hasPermission(db, user, 'pos_checkout') && !hasPermission(db, user, 'receivables_manage')) {
+    throw new Error('Peran Anda tidak memiliki hak akses untuk mengelola transaksi SIPLah.');
+  }
+
+  const branch = resolveAuthorizedBranch(db, user, payload.branchId, true);
+  const schoolName = cleanStr(payload.schoolName, 140);
+  if (!schoolName) throw new Error('Nama sekolah / instansi wajib diisi.');
+
+  const now = new Date().toISOString();
+  const invoiceDate = cleanStr(payload.invoiceDate, 20) || now.slice(0, 10);
+  const invoiceNumber =
+    cleanStr(payload.invoiceNumber, 80) || genInvoiceNumber('SIPLAH');
+
+  const poEntries: SiplahPoEntry[] = (payload.poEntries || [])
+    .filter((po) => po.keterangan.trim() || po.invoiceAmount > 0 || po.receivedAmount > 0)
+    .map((po) => {
+      const serviceFeePercent = cleanNum(po.serviceFeePercent, 0, 100);
+      const invoiceAmount = Math.round(cleanNum(po.invoiceAmount, 0, 10_000_000_000));
+      const receivedAmount = Math.round(cleanNum(po.receivedAmount, 0, 10_000_000_000));
+      const serviceFeeAmount = Math.round((receivedAmount * serviceFeePercent) / 100);
+      return {
+        id: po.id || genId('spo'),
+        keterangan: cleanStr(po.keterangan, 120) || '-',
+        serviceFeePercent,
+        invoiceAmount,
+        receivedAmount,
+        serviceFeeAmount,
+        picName: cleanStr(po.picName, 60),
+      };
+    });
+
+  const goodsItems: SiplahGoodsItem[] = (payload.goodsItems || [])
+    .filter((item) => item.name.trim() && Number(item.qty) > 0)
+    .map((item) => {
+      const qty = cleanNum(item.qty, 0.01, 1_000_000);
+      const unitPrice = Math.round(cleanNum(item.unitPrice, 0, 1_000_000_000));
+      const subtotal = Math.round(qty * unitPrice);
+      const prod = item.productId ? db.products.find((p) => p.id === item.productId) : undefined;
+      return {
+        id: item.id || genId('sgi'),
+        productId: prod?.id || undefined,
+        sku: prod?.sku || cleanStr(item.sku || '', 60) || undefined,
+        name: cleanStr(item.name, 140),
+        qty,
+        unit: cleanStr(item.unit || prod?.unit || 'PCS', 30),
+        baseQtyMultiplier: Math.max(1, cleanNum(item.baseQtyMultiplier ?? 1, 1, 100_000)),
+        unitPrice,
+        subtotal,
+        deductStock: Boolean(prod && item.deductStock !== false),
+      };
+    });
+
+  if (poEntries.length === 0 && goodsItems.length === 0) {
+    throw new Error('Tambahkan minimal 1 baris PO SIPLah atau 1 barang orderan.');
+  }
+
+  const totalSiplahInvoice = poEntries.reduce((sum, p) => sum + p.invoiceAmount, 0);
+  const totalReceivedAmount = poEntries.reduce((sum, p) => sum + p.receivedAmount, 0);
+  const totalServiceFee = poEntries.reduce((sum, p) => sum + p.serviceFeeAmount, 0);
+  const servicePpn = Math.round(cleanNum(payload.servicePpn ?? 0, 0, 10_000_000_000));
+  const serviceGrandTotal = totalServiceFee + servicePpn;
+
+  const goodsSubtotal = goodsItems.reduce((sum, g) => sum + g.subtotal, 0);
+  const goodsPpn = Math.round(cleanNum(payload.goodsPpn ?? 0, 0, 10_000_000_000));
+  const goodsGrandTotal = goodsSubtotal + goodsPpn;
+
+  const refundAmount = totalReceivedAmount - goodsGrandTotal - serviceGrandTotal;
+  const status: SiplahOrderStatus = payload.status || 'sent';
+
+  if (id) {
+    const existing = db.siplahOrders.find((s) => s.id === id);
+    if (!existing) throw new Error('Data transaksi SIPLah tidak ditemukan.');
+
+    // Return previous stock temporarily so we can cleanly validate & re-deduct
+    const hadDeducted = existing.stockDeducted;
+    const prevBranch = existing.branchId;
+    const prevGoods = existing.goodsItems.map((g) => ({ ...g }));
+
+    if (hadDeducted) {
+      returnSiplahOrderStock(db, user, existing, 'Penyesuaian edit');
+    }
+
+    try {
+      const shouldDeduct = status !== 'voided' && goodsItems.some((g) => g.productId && g.deductStock);
+      if (shouldDeduct) {
+        deductSiplahOrderStock(db, user, branch, invoiceNumber, schoolName, goodsItems);
+      }
+
+      existing.branchId = branch.id;
+      existing.branchName = branch.name;
+      existing.invoiceNumber = invoiceNumber;
+      existing.invoiceDate = invoiceDate;
+      existing.marketplace = payload.marketplace || 'SIPLah Blibli';
+      existing.schoolName = schoolName;
+      existing.schoolMemberId = cleanStr(payload.schoolMemberId || '', 60) || undefined;
+      existing.poEntries = poEntries;
+      existing.totalSiplahInvoice = totalSiplahInvoice;
+      existing.totalReceivedAmount = totalReceivedAmount;
+      existing.totalServiceFee = totalServiceFee;
+      existing.servicePpn = servicePpn;
+      existing.serviceGrandTotal = serviceGrandTotal;
+      existing.goodsItems = goodsItems;
+      existing.goodsSubtotal = goodsSubtotal;
+      existing.goodsPpn = goodsPpn;
+      existing.goodsGrandTotal = goodsGrandTotal;
+      existing.refundAmount = refundAmount;
+      existing.marketingName = cleanStr(payload.marketingName, 80);
+      existing.accountingName = cleanStr(payload.accountingName, 80);
+      existing.notes = cleanStr(payload.notes || '', 300);
+      existing.status = status;
+      existing.stockDeducted = shouldDeduct;
+      existing.updatedAt = now;
+
+      recordAuditLog(
+        db,
+        user,
+        'sales',
+        'Ubah Transaksi SIPLah',
+        `Memperbarui invoice SIPLah ${invoiceNumber} (${schoolName})`,
+        { targetId: existing.id, branch }
+      );
+      await persistDb(db);
+      return { order: existing };
+    } catch (err) {
+      // Roll back stock if validation failed during edit
+      if (hadDeducted) {
+        const origBranch = db.branches.find((b) => b.id === prevBranch) || branch;
+        existing.goodsItems = prevGoods;
+        deductSiplahOrderStock(db, user, origBranch, existing.invoiceNumber, existing.schoolName, prevGoods);
+        existing.stockDeducted = true;
+      }
+      throw err;
+    }
+  }
+
+  const shouldDeduct = status !== 'voided' && goodsItems.some((g) => g.productId && g.deductStock);
+  if (shouldDeduct) {
+    deductSiplahOrderStock(db, user, branch, invoiceNumber, schoolName, goodsItems);
+  }
+
+  const order: SiplahOrderRecord = {
+    id: genId('sip'),
+    branchId: branch.id,
+    branchName: branch.name,
+    invoiceNumber,
+    invoiceDate,
+    marketplace: payload.marketplace || 'SIPLah Blibli',
+    schoolName,
+    schoolMemberId: cleanStr(payload.schoolMemberId || '', 60) || undefined,
+    poEntries,
+    totalSiplahInvoice,
+    totalReceivedAmount,
+    totalServiceFee,
+    servicePpn,
+    serviceGrandTotal,
+    goodsItems,
+    goodsSubtotal,
+    goodsPpn,
+    goodsGrandTotal,
+    refundAmount,
+    marketingName: cleanStr(payload.marketingName, 80),
+    accountingName: cleanStr(payload.accountingName, 80),
+    notes: cleanStr(payload.notes || '', 300),
+    status,
+    stockDeducted: shouldDeduct,
+    createdById: user.id,
+    createdByName: user.displayName,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  db.siplahOrders.unshift(order);
+  recordAuditLog(
+    db,
+    user,
+    'sales',
+    'Buat Invoice SIPLah',
+    `Mencatat SIPLah ${invoiceNumber} (${schoolName}) — Orderan Rp ${goodsGrandTotal.toLocaleString('id-ID')}, Jasa Rp ${serviceGrandTotal.toLocaleString('id-ID')}`,
+    { targetId: order.id, branch }
+  );
+  await persistDb(db);
+  return { order };
+}
+
+export async function updateSiplahOrderStatusApi(
+  id: string,
+  nextStatus: SiplahOrderStatus
+): Promise<{ order: SiplahOrderRecord }> {
+  const { db, user } = await requireActiveContext(false);
+  if (!hasPermission(db, user, 'pos_checkout') && !hasPermission(db, user, 'receivables_manage')) {
+    throw new Error('Peran Anda tidak memiliki hak akses untuk mengubah status SIPLah.');
+  }
+  const order = db.siplahOrders.find((s) => s.id === id);
+  if (!order) throw new Error('Data transaksi SIPLah tidak ditemukan.');
+
+  const branch = db.branches.find((b) => b.id === order.branchId) || getMainBranch(db);
+
+  if (nextStatus === 'voided' && order.stockDeducted) {
+    returnSiplahOrderStock(db, user, order, 'Pembatalan invoice');
+  } else if (nextStatus !== 'voided' && !order.stockDeducted) {
+    const hasLinkedGoods = order.goodsItems.some((g) => g.productId && g.deductStock);
+    if (hasLinkedGoods) {
+      deductSiplahOrderStock(
+        db,
+        user,
+        branch,
+        order.invoiceNumber,
+        order.schoolName,
+        order.goodsItems
+      );
+      order.stockDeducted = true;
+    }
+  }
+
+  order.status = nextStatus;
+  order.updatedAt = new Date().toISOString();
+
+  recordAuditLog(
+    db,
+    user,
+    'sales',
+    'Ubah Status SIPLah',
+    `Status ${order.invoiceNumber} (${order.schoolName}) diubah ke ${nextStatus}`,
+    { targetId: order.id, branch }
+  );
+  await persistDb(db);
+  return { order };
+}
+
+export async function deleteSiplahOrderApi(id: string): Promise<void> {
+  const { db, user } = await requireActiveContext(false);
+  if (!hasPermission(db, user, 'transactions_void') && !hasPermission(db, user, 'receivables_manage')) {
+    throw new Error('Peran Anda tidak memiliki hak akses untuk menghapus transaksi SIPLah.');
+  }
+  const order = db.siplahOrders.find((s) => s.id === id);
+  if (!order) return;
+  if (order.stockDeducted) {
+    returnSiplahOrderStock(db, user, order, 'Hapus invoice');
+  }
+  db.siplahOrders = db.siplahOrders.filter((s) => s.id !== id);
+  recordAuditLog(
+    db,
+    user,
+    'sales',
+    'Hapus Invoice SIPLah',
+    `Menghapus invoice SIPLah ${order.invoiceNumber} (${order.schoolName})`,
+    { targetId: order.id }
+  );
+  await persistDb(db);
+}
+
+export async function bulkDeleteSiplahOrdersApi(
+  ids: string[]
+): Promise<{ deletedCount: number }> {
+  const { db, user } = await requireActiveContext(false);
+  if (!hasPermission(db, user, 'transactions_void') && !hasPermission(db, user, 'receivables_manage')) {
+    throw new Error('Peran Anda tidak memiliki hak akses untuk menghapus transaksi SIPLah.');
+  }
+  const idSet = new Set(ids.filter(Boolean));
+  if (idSet.size === 0) return { deletedCount: 0 };
+  let deletedCount = 0;
+  for (const order of db.siplahOrders) {
+    if (idSet.has(order.id)) {
+      if (order.stockDeducted) {
+        returnSiplahOrderStock(db, user, order, 'Hapus massal');
+      }
+      deletedCount += 1;
+    }
+  }
+  db.siplahOrders = db.siplahOrders.filter((s) => !idSet.has(s.id));
+  if (deletedCount > 0) {
+    recordAuditLog(
+      db,
+      user,
+      'sales',
+      'Hapus Massal SIPLah',
+      `Menghapus ${deletedCount} invoice SIPLah secara massal`
+    );
+    await persistDb(db);
+  }
+  return { deletedCount };
+}
+
 // =========================================================================
 // 9. BACKUP, RESTORE & DIRECT SUPABASE STORAGE
 // =========================================================================
@@ -3935,6 +4370,7 @@ export async function downloadBackupApi(): Promise<Record<string, unknown>> {
       salesReturns: db.salesReturns,
       distributorReturns: db.distributorReturns,
       bundles: db.bundles,
+      siplahOrders: db.siplahOrders,
       auditLogs: db.auditLogs,
     },
   };

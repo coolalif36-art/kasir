@@ -659,6 +659,79 @@ export interface StockLogRecord {
   createdAt: string;
 }
 
+export type SiplahOrderStatus = 'draft' | 'sent' | 'paid' | 'completed' | 'voided';
+
+export type SiplahMarketplace =
+  | 'SIPLah Blibli'
+  | 'SIPLah TokoLadang'
+  | 'SIPLah PesonaEdu'
+  | 'SIPLah Eureka'
+  | 'SIPLah Inti'
+  | 'SIPLah Telkom'
+  | 'Lainnya';
+
+export interface SiplahPoEntry {
+  id: string;
+  keterangan: string;
+  serviceFeePercent: number;
+  invoiceAmount: number;
+  receivedAmount: number;
+  serviceFeeAmount: number;
+  picName: string;
+}
+
+export interface SiplahGoodsItem {
+  id: string;
+  productId?: string;
+  sku?: string;
+  name: string;
+  qty: number;
+  unit: string;
+  baseQtyMultiplier: number;
+  unitPrice: number;
+  subtotal: number;
+  deductStock: boolean;
+}
+
+export interface SiplahOrderRecord {
+  id: string;
+  branchId: string;
+  branchName: string;
+  invoiceNumber: string;
+  invoiceDate: string;
+  marketplace: SiplahMarketplace;
+  schoolName: string;
+  schoolMemberId?: string;
+  poEntries: SiplahPoEntry[];
+  totalSiplahInvoice: number;
+  totalReceivedAmount: number;
+  totalServiceFee: number;
+  servicePpn: number;
+  serviceGrandTotal: number;
+  goodsItems: SiplahGoodsItem[];
+  goodsSubtotal: number;
+  goodsPpn: number;
+  goodsGrandTotal: number;
+  refundAmount: number;
+  marketingName: string;
+  accountingName: string;
+  notes: string;
+  status: SiplahOrderStatus;
+  stockDeducted: boolean;
+  createdById: string;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const SIPLAH_STATUS_LABELS: Record<SiplahOrderStatus, string> = {
+  draft: 'Draft',
+  sent: 'Proses / Dikirim',
+  paid: 'Dana Cair',
+  completed: 'Selesai',
+  voided: 'Dibatalkan',
+};
+
 export interface CartItem {
   product: Product;
   qty: number;
@@ -682,6 +755,7 @@ export interface BootstrapPayload {
   salesReturns: SalesReturnRecord[];
   distributorReturns: DistributorReturnRecord[];
   bundles: BundlePromoRecord[];
+  siplahOrders: SiplahOrderRecord[];
   auditLogs: AuditLogRecord[];
   users: AuthUser[];
 }
