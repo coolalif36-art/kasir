@@ -12,6 +12,10 @@ import {
   CashMovementType,
   CashierShiftRecord,
   CategoryRecord,
+  ConsignmentItem,
+  ConsignmentRecord,
+  ConsignmentStatus,
+  ConsignmentVisitLog,
   Distributor,
   DistributorPurchase,
   DistributorPurchaseItem,
@@ -97,6 +101,7 @@ interface PosDatabase {
   distributorReturns: DistributorReturnRecord[];
   bundles: BundlePromoRecord[];
   siplahOrders: SiplahOrderRecord[];
+  consignments: ConsignmentRecord[];
   auditLogs: import('../types/pos').AuditLogRecord[];
 }
 
@@ -468,6 +473,7 @@ function createEmptyDb(): PosDatabase {
     distributorReturns: [],
     bundles: [],
     siplahOrders: [],
+    consignments: [],
     auditLogs: [],
   };
 }
@@ -548,6 +554,7 @@ function hydratePosDatabase(parsed?: Partial<PosDatabase> | null): PosDatabase {
     distributorReturns: Array.isArray(parsed.distributorReturns) ? parsed.distributorReturns : [],
     bundles: Array.isArray(parsed.bundles) ? parsed.bundles : [],
     siplahOrders: Array.isArray(parsed.siplahOrders) ? parsed.siplahOrders : [],
+    consignments: Array.isArray(parsed.consignments) ? parsed.consignments : [],
     auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
   };
 }
@@ -902,6 +909,9 @@ function buildBootstrapForUser(db: PosDatabase, user: StoredUser): BootstrapPayl
     siplahOrders: lockedBranchId
       ? db.siplahOrders.filter((s) => s.branchId === lockedBranchId)
       : db.siplahOrders,
+    consignments: lockedBranchId
+      ? db.consignments.filter((c) => c.branchId === lockedBranchId)
+      : db.consignments,
     auditLogs: canAudit
       ? lockedBranchId
         ? db.auditLogs.filter((a) => !a.branchId || a.branchId === lockedBranchId)
@@ -991,6 +1001,9 @@ function applyBackupPayloadToDb(
   db.bundles = Array.isArray(payload.bundles) ? (payload.bundles as BundlePromoRecord[]) : [];
   db.siplahOrders = Array.isArray(payload.siplahOrders)
     ? (payload.siplahOrders as SiplahOrderRecord[])
+    : [];
+  db.consignments = Array.isArray(payload.consignments)
+    ? (payload.consignments as ConsignmentRecord[])
     : [];
   db.auditLogs = Array.isArray(payload.auditLogs)
     ? (payload.auditLogs as import('../types/pos').AuditLogRecord[])
@@ -4343,6 +4356,502 @@ export async function bulkDeleteSiplahOrdersApi(
 }
 
 // =========================================================================
+// 8C. KONSINYASI / TITIP JUAL KE TOKO MITRA (SALES DROP & RETUR STOK)
+// =========================================================================
+export interface ConsignmentCreatePayload {
+  branchId?: string;
+  consignmentNumber?: string;
+  consignmentDate: string;
+  dueDate?: string;
+  partnerStoreName: string;
+  partnerPhone?: string;
+  partnerAddress?: string;
+  partnerMemberId?: string;
+  salesName: string;
+  commissionPercent?: number;
+  notes?: string;
+  items: Array<{
+    productId: string;
+    qtyConsigned: number;
+    unit: string;
+    baseQtyMultiplier?: number;
+    unitPrice: number;
+  }>;
+}
+
+export interface ConsignmentVisitPayload {
+  salesName: string;
+  visitedAt?: string;
+  commissionPercent?: number;
+  paymentReceived: number;
+  paymentMethod: Exclude<PaymentMethod, 'credit'>;
+  note?: string;
+  itemUpdates: Array<{
+    itemId: string;
+    soldDelta: number;
+    returnedDelta: number;
+  }>;
+}
+
+function recalcConsignmentTotals(record: ConsignmentRecord): void {
+  let totalConsignedQty = 0;
+  let totalSoldQty = 0;
+  let totalReturnedQty = 0;
+  let totalRemainingQty = 0;
+  let totalConsignedValue = 0;
+  let grossSoldAmount = 0;
+
+  for (const item of record.items) {
+    item.qtyRemaining = Math.max(0, item.qtyConsigned - item.qtySold - item.qtyReturned);
+    item.soldAmount = Math.round(item.qtySold * item.unitPrice);
+    totalConsignedQty += item.qtyConsigned;
+    totalSoldQty += item.qtySold;
+    totalReturnedQty += item.qtyReturned;
+    totalRemainingQty += item.qtyRemaining;
+    totalConsignedValue += Math.round(item.qtyConsigned * item.unitPrice);
+    grossSoldAmount += item.soldAmount;
+  }
+
+  const pct = Math.max(0, Math.min(100, Number(record.commissionPercent) || 0));
+  const commissionAmount = Math.round((grossSoldAmount * pct) / 100);
+  const netReceivableAmount = Math.max(0, grossSoldAmount - commissionAmount);
+  const remainingPayment = Math.max(0, netReceivableAmount - record.amountPaid);
+
+  record.totalConsignedQty = totalConsignedQty;
+  record.totalSoldQty = totalSoldQty;
+  record.totalReturnedQty = totalReturnedQty;
+  record.totalRemainingQty = totalRemainingQty;
+  record.totalConsignedValue = totalConsignedValue;
+  record.grossSoldAmount = grossSoldAmount;
+  record.commissionAmount = commissionAmount;
+  record.netReceivableAmount = netReceivableAmount;
+  record.remainingPayment = remainingPayment;
+
+  if (record.status !== 'voided') {
+    if (totalRemainingQty === 0 && remainingPayment <= 0) {
+      record.status = 'settled';
+    } else if (totalSoldQty > 0 || totalReturnedQty > 0 || record.amountPaid > 0) {
+      record.status = 'partial';
+    } else {
+      record.status = 'active';
+    }
+  }
+}
+
+function returnConsignmentRemainingStock(
+  db: PosDatabase,
+  user: StoredUser,
+  record: ConsignmentRecord,
+  reasonLabel: string
+): number {
+  const branch = db.branches.find((b) => b.id === record.branchId) || getMainBranch(db);
+  const now = new Date().toISOString();
+  let restoredBaseTotal = 0;
+
+  for (const item of record.items) {
+    if (item.qtyRemaining <= 0) continue;
+    const prod = db.products.find((p) => p.id === item.productId);
+    if (!prod) continue;
+    const baseQty = Math.round(item.qtyRemaining * (item.baseQtyMultiplier || 1));
+    if (baseQty <= 0) continue;
+
+    const prevStock = getBranchStock(db, prod, branch.id);
+    const nextStock = prevStock + baseQty;
+    setBranchStock(db, prod, branch.id, nextStock);
+    prod.updatedAt = now;
+    restoredBaseTotal += baseQty;
+
+    db.stockLogs.unshift({
+      id: genId('slg'),
+      branchId: branch.id,
+      branchName: branch.name,
+      productId: prod.id,
+      productName: prod.name,
+      type: 'consignment_return',
+      quantityChange: baseQty,
+      stockBefore: prevStock,
+      stockAfter: nextStock,
+      reason: `${reasonLabel} Konsinyasi — ${record.partnerStoreName} (Sales ${record.salesName})`,
+      referenceId: record.consignmentNumber,
+      actorId: user.id,
+      actorName: user.displayName,
+      createdAt: now,
+    });
+  }
+
+  return restoredBaseTotal;
+}
+
+export async function createConsignmentApi(
+  payload: ConsignmentCreatePayload
+): Promise<{ consignment: ConsignmentRecord }> {
+  const { db, user } = await requireActiveContext(false);
+  if (
+    !hasPermission(db, user, 'pos_checkout') &&
+    !hasPermission(db, user, 'stock_adjust') &&
+    !hasPermission(db, user, 'receivables_manage')
+  ) {
+    throw new Error('Peran Anda tidak memiliki hak akses untuk membuat titipan konsinyasi.');
+  }
+
+  const branch = resolveAuthorizedBranch(db, user, payload.branchId, true);
+  const partnerStoreName = cleanStr(payload.partnerStoreName, 140);
+  const salesName = cleanStr(payload.salesName, 100);
+  if (!partnerStoreName) throw new Error('Nama toko mitra / toko kecil wajib diisi.');
+  if (!salesName) throw new Error('Nama sales pengantar wajib diisi.');
+  if (!Array.isArray(payload.items) || payload.items.length === 0) {
+    throw new Error('Tambahkan minimal satu barang dari Master Data untuk dititipkan.');
+  }
+
+  // Validate stock availability across all items (handling duplicate product rows cleanly)
+  const requiredByProduct = new Map<string, { prod: Product; baseQty: number }>();
+  const resolvedItems: ConsignmentItem[] = [];
+
+  for (const raw of payload.items) {
+    const prod = db.products.find((p) => p.id === raw.productId);
+    if (!prod) throw new Error('Salah satu produk tidak ditemukan di Master Data.');
+    const qty = Math.max(0, Math.round(Number(raw.qtyConsigned) || 0));
+    if (qty <= 0) continue;
+    const mult = Math.max(1, Math.round(Number(raw.baseQtyMultiplier) || 1));
+    const unitPrice = Math.max(0, Math.round(Number(raw.unitPrice) || 0));
+    const baseQty = qty * mult;
+
+    const existingReq = requiredByProduct.get(prod.id);
+    if (existingReq) {
+      existingReq.baseQty += baseQty;
+    } else {
+      requiredByProduct.set(prod.id, { prod, baseQty });
+    }
+
+    resolvedItems.push({
+      id: genId('kni'),
+      productId: prod.id,
+      sku: prod.sku,
+      name: prod.name,
+      unit: cleanStr(raw.unit || prod.unit || 'PCS', 24).toUpperCase(),
+      baseQtyMultiplier: mult,
+      qtyConsigned: qty,
+      qtySold: 0,
+      qtyReturned: 0,
+      qtyRemaining: qty,
+      unitPrice,
+      costPrice: prod.costPrice || 0,
+      soldAmount: 0,
+    });
+  }
+
+  if (resolvedItems.length === 0) {
+    throw new Error('Jumlah barang yang dititipkan harus lebih dari 0.');
+  }
+
+  for (const { prod, baseQty } of requiredByProduct.values()) {
+    const avail = getBranchStock(db, prod, branch.id);
+    if (avail < baseQty) {
+      throw new Error(
+        `Stok "${prod.name}" di cabang ${branch.name} tidak mencukupi (tersedia ${avail} ${prod.unit}, dibutuhkan ${baseQty} ${prod.unit}).`
+      );
+    }
+  }
+
+  const now = new Date().toISOString();
+  const consignmentDate = cleanStr(payload.consignmentDate, 20) || now.slice(0, 10);
+  const seq = db.consignments.length + 1;
+  const datePart = consignmentDate.replace(/-/g, '');
+  const consignmentNumber =
+    cleanStr(payload.consignmentNumber || '', 60) ||
+    `KNS-${datePart}-${String(seq).padStart(3, '0')}`;
+
+  // Deduct stock immediately for consigned items
+  for (const item of resolvedItems) {
+    const prod = db.products.find((p) => p.id === item.productId);
+    if (!prod) continue;
+    const baseQty = item.qtyConsigned * item.baseQtyMultiplier;
+    const prevStock = getBranchStock(db, prod, branch.id);
+    const nextStock = Math.max(0, prevStock - baseQty);
+    setBranchStock(db, prod, branch.id, nextStock);
+    prod.updatedAt = now;
+
+    db.stockLogs.unshift({
+      id: genId('slg'),
+      branchId: branch.id,
+      branchName: branch.name,
+      productId: prod.id,
+      productName: prod.name,
+      type: 'consignment_out',
+      quantityChange: -baseQty,
+      stockBefore: prevStock,
+      stockAfter: nextStock,
+      reason: `Titip konsinyasi ke ${partnerStoreName} via Sales ${salesName} (${item.qtyConsigned} ${item.unit})`,
+      referenceId: consignmentNumber,
+      actorId: user.id,
+      actorName: user.displayName,
+      createdAt: now,
+    });
+  }
+
+  const record: ConsignmentRecord = {
+    id: genId('kns'),
+    consignmentNumber,
+    consignmentDate,
+    dueDate: cleanStr(payload.dueDate || '', 20) || undefined,
+    branchId: branch.id,
+    branchName: branch.name,
+    partnerStoreName,
+    partnerPhone: cleanStr(payload.partnerPhone || '', 40),
+    partnerAddress: cleanStr(payload.partnerAddress || '', 220),
+    partnerMemberId: cleanStr(payload.partnerMemberId || '', 60) || undefined,
+    salesName,
+    commissionPercent: Math.max(0, Math.min(100, Number(payload.commissionPercent) || 0)),
+    items: resolvedItems,
+    totalConsignedQty: 0,
+    totalSoldQty: 0,
+    totalReturnedQty: 0,
+    totalRemainingQty: 0,
+    totalConsignedValue: 0,
+    grossSoldAmount: 0,
+    commissionAmount: 0,
+    netReceivableAmount: 0,
+    amountPaid: 0,
+    remainingPayment: 0,
+    status: 'active',
+    visitLogs: [],
+    notes: cleanStr(payload.notes || '', 300),
+    createdById: user.id,
+    createdByName: user.displayName,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  recalcConsignmentTotals(record);
+  db.consignments.unshift(record);
+
+  recordAuditLog(
+    db,
+    user,
+    'sales',
+    'Buat Titipan Konsinyasi',
+    `Menitipkan ${record.totalConsignedQty} item (${consignmentNumber}) ke ${partnerStoreName} via Sales ${salesName}`,
+    { targetId: record.id, branch }
+  );
+  await persistDb(db);
+  return { consignment: record };
+}
+
+export async function settleConsignmentVisitApi(
+  id: string,
+  payload: ConsignmentVisitPayload
+): Promise<{ consignment: ConsignmentRecord; restoredBaseQty: number }> {
+  const { db, user } = await requireActiveContext(false);
+  if (
+    !hasPermission(db, user, 'pos_checkout') &&
+    !hasPermission(db, user, 'stock_adjust') &&
+    !hasPermission(db, user, 'receivables_manage')
+  ) {
+    throw new Error('Peran Anda tidak memiliki hak akses untuk mencatat setoran/retur konsinyasi.');
+  }
+
+  const record = db.consignments.find((c) => c.id === id);
+  if (!record) throw new Error('Nota konsinyasi tidak ditemukan.');
+  if (record.status === 'voided') {
+    throw new Error('Nota konsinyasi yang sudah dibatalkan tidak dapat diperbarui.');
+  }
+
+  const branch = db.branches.find((b) => b.id === record.branchId) || getMainBranch(db);
+  const salesName = cleanStr(payload.salesName || record.salesName, 100) || record.salesName;
+  const paymentReceived = Math.max(0, Math.round(Number(payload.paymentReceived) || 0));
+  const now = new Date().toISOString();
+
+  // Validate all item deltas before mutating stock
+  const updates = Array.isArray(payload.itemUpdates) ? payload.itemUpdates : [];
+  let visitSoldQty = 0;
+  let visitReturnedQty = 0;
+  let visitSoldAmount = 0;
+
+  for (const upd of updates) {
+    const item = record.items.find((it) => it.id === upd.itemId);
+    if (!item) continue;
+    const soldDelta = Math.max(0, Math.round(Number(upd.soldDelta) || 0));
+    const retDelta = Math.max(0, Math.round(Number(upd.returnedDelta) || 0));
+    if (soldDelta + retDelta > item.qtyRemaining) {
+      throw new Error(
+        `Jumlah laku + kembali untuk "${item.name}" (${soldDelta + retDelta}) melebihi sisa titipan di toko (${item.qtyRemaining} ${item.unit}).`
+      );
+    }
+    visitSoldQty += soldDelta;
+    visitReturnedQty += retDelta;
+    visitSoldAmount += Math.round(soldDelta * item.unitPrice);
+  }
+
+  if (visitSoldQty === 0 && visitReturnedQty === 0 && paymentReceived === 0) {
+    throw new Error('Masukkan minimal jumlah barang laku, barang kembali (retur), atau setoran pembayaran.');
+  }
+
+  // Apply item deltas & automatically return stock for returnedDelta > 0
+  let restoredBaseQty = 0;
+  for (const upd of updates) {
+    const item = record.items.find((it) => it.id === upd.itemId);
+    if (!item) continue;
+    const soldDelta = Math.max(0, Math.round(Number(upd.soldDelta) || 0));
+    const retDelta = Math.max(0, Math.round(Number(upd.returnedDelta) || 0));
+    if (soldDelta === 0 && retDelta === 0) continue;
+
+    item.qtySold += soldDelta;
+    item.qtyReturned += retDelta;
+
+    if (retDelta > 0) {
+      const prod = db.products.find((p) => p.id === item.productId);
+      if (prod) {
+        const baseQty = Math.round(retDelta * (item.baseQtyMultiplier || 1));
+        if (baseQty > 0) {
+          const prevStock = getBranchStock(db, prod, branch.id);
+          const nextStock = prevStock + baseQty;
+          setBranchStock(db, prod, branch.id, nextStock);
+          prod.updatedAt = now;
+          restoredBaseQty += baseQty;
+
+          db.stockLogs.unshift({
+            id: genId('slg'),
+            branchId: branch.id,
+            branchName: branch.name,
+            productId: prod.id,
+            productName: prod.name,
+            type: 'consignment_return',
+            quantityChange: baseQty,
+            stockBefore: prevStock,
+            stockAfter: nextStock,
+            reason: `Barang kembali konsinyasi dari ${record.partnerStoreName} via Sales ${salesName} (+${retDelta} ${item.unit})`,
+            referenceId: record.consignmentNumber,
+            actorId: user.id,
+            actorName: user.displayName,
+            createdAt: now,
+          });
+        }
+      }
+    }
+  }
+
+  if (typeof payload.commissionPercent === 'number' && Number.isFinite(payload.commissionPercent)) {
+    record.commissionPercent = Math.max(0, Math.min(100, payload.commissionPercent));
+  }
+  record.amountPaid += paymentReceived;
+
+  const visitLog: ConsignmentVisitLog = {
+    id: genId('kvl'),
+    visitedAt: cleanStr(payload.visitedAt || '', 30) || now,
+    salesName,
+    totalSoldQty: visitSoldQty,
+    totalReturnedQty: visitReturnedQty,
+    soldAmount: visitSoldAmount,
+    paymentReceived,
+    paymentMethod: payload.paymentMethod || 'cash',
+    note: cleanStr(payload.note || '', 260),
+    actorName: user.displayName,
+  };
+  record.visitLogs.unshift(visitLog);
+
+  recalcConsignmentTotals(record);
+  record.updatedAt = now;
+
+  recordAuditLog(
+    db,
+    user,
+    'sales',
+    'Kunjungan / Setoran Konsinyasi',
+    `${record.consignmentNumber} (${record.partnerStoreName}): Laku +${visitSoldQty}, Kembali +${visitReturnedQty} (masuk stok), Setor Rp ${paymentReceived.toLocaleString('id-ID')}`,
+    { targetId: record.id, branch }
+  );
+  await persistDb(db);
+  return { consignment: record, restoredBaseQty };
+}
+
+export async function voidConsignmentApi(
+  id: string
+): Promise<{ consignment: ConsignmentRecord; restoredBaseQty: number }> {
+  const { db, user } = await requireActiveContext(false);
+  if (!hasPermission(db, user, 'transactions_void') && !hasPermission(db, user, 'stock_adjust')) {
+    throw new Error('Peran Anda tidak memiliki hak akses untuk membatalkan konsinyasi.');
+  }
+  const record = db.consignments.find((c) => c.id === id);
+  if (!record) throw new Error('Nota konsinyasi tidak ditemukan.');
+  if (record.status === 'voided') return { consignment: record, restoredBaseQty: 0 };
+
+  const branch = db.branches.find((b) => b.id === record.branchId) || getMainBranch(db);
+  const restoredBaseQty = returnConsignmentRemainingStock(db, user, record, 'Pembatalan');
+  for (const item of record.items) {
+    item.qtyReturned += item.qtyRemaining;
+    item.qtyRemaining = 0;
+  }
+  record.status = 'voided';
+  recalcConsignmentTotals(record);
+  record.updatedAt = new Date().toISOString();
+
+  recordAuditLog(
+    db,
+    user,
+    'sales',
+    'Batalkan Konsinyasi',
+    `Membatalkan ${record.consignmentNumber} (${record.partnerStoreName}) & mengembalikan ${restoredBaseQty} unit sisa ke stok cabang`,
+    { targetId: record.id, branch }
+  );
+  await persistDb(db);
+  return { consignment: record, restoredBaseQty };
+}
+
+export async function deleteConsignmentApi(id: string): Promise<void> {
+  const { db, user } = await requireActiveContext(false);
+  if (!hasPermission(db, user, 'transactions_void') && !hasPermission(db, user, 'stock_adjust')) {
+    throw new Error('Peran Anda tidak memiliki hak akses untuk menghapus nota konsinyasi.');
+  }
+  const record = db.consignments.find((c) => c.id === id);
+  if (!record) return;
+  if (record.status !== 'voided' && record.totalRemainingQty > 0) {
+    returnConsignmentRemainingStock(db, user, record, 'Hapus nota');
+  }
+  db.consignments = db.consignments.filter((c) => c.id !== id);
+  recordAuditLog(
+    db,
+    user,
+    'sales',
+    'Hapus Nota Konsinyasi',
+    `Menghapus nota konsinyasi ${record.consignmentNumber} (${record.partnerStoreName})`,
+    { targetId: record.id }
+  );
+  await persistDb(db);
+}
+
+export async function bulkDeleteConsignmentsApi(
+  ids: string[]
+): Promise<{ deletedCount: number }> {
+  const { db, user } = await requireActiveContext(false);
+  if (!hasPermission(db, user, 'transactions_void') && !hasPermission(db, user, 'stock_adjust')) {
+    throw new Error('Peran Anda tidak memiliki hak akses untuk menghapus nota konsinyasi.');
+  }
+  const idSet = new Set(ids.filter(Boolean));
+  if (idSet.size === 0) return { deletedCount: 0 };
+  let deletedCount = 0;
+  for (const rec of db.consignments) {
+    if (idSet.has(rec.id)) {
+      if (rec.status !== 'voided' && rec.totalRemainingQty > 0) {
+        returnConsignmentRemainingStock(db, user, rec, 'Hapus massal');
+      }
+      deletedCount += 1;
+    }
+  }
+  db.consignments = db.consignments.filter((c) => !idSet.has(c.id));
+  if (deletedCount > 0) {
+    recordAuditLog(
+      db,
+      user,
+      'sales',
+      'Hapus Massal Konsinyasi',
+      `Menghapus ${deletedCount} nota konsinyasi secara massal`
+    );
+    await persistDb(db);
+  }
+  return { deletedCount };
+}
+
+// =========================================================================
 // 9. BACKUP, RESTORE & DIRECT SUPABASE STORAGE
 // =========================================================================
 export async function downloadBackupApi(): Promise<Record<string, unknown>> {
@@ -4371,6 +4880,7 @@ export async function downloadBackupApi(): Promise<Record<string, unknown>> {
       distributorReturns: db.distributorReturns,
       bundles: db.bundles,
       siplahOrders: db.siplahOrders,
+      consignments: db.consignments,
       auditLogs: db.auditLogs,
     },
   };

@@ -26,6 +26,7 @@ import {
   Ruler,
   ShieldCheck,
   ShoppingCart,
+  Store,
   Sun,
   Tag,
   Truck,
@@ -76,6 +77,7 @@ import { ReceivablesView } from './components/ReceivablesView';
 import { ReturnsView } from './components/ReturnsView';
 import { BundlesView } from './components/BundlesView';
 import { SiplahView } from './components/SiplahView';
+import { ConsignmentView } from './components/ConsignmentView';
 import { PdfPreviewModal } from './components/PdfPreviewModal';
 
 type NavTabId =
@@ -83,6 +85,7 @@ type NavTabId =
   | 'shifts'
   | 'sales_data'
   | 'siplah'
+  | 'consignments'
   | 'receivables'
   | 'returns'
   | 'bundles'
@@ -322,6 +325,16 @@ export default function App() {
         visible: hasPerm('pos_checkout') || hasPerm('receivables_manage') || hasPerm('reports_view'),
       },
       {
+        id: 'consignments',
+        label: 'Konsinyasi / Titip Jual',
+        icon: Store,
+        visible:
+          hasPerm('pos_checkout') ||
+          hasPerm('stock_adjust') ||
+          hasPerm('receivables_manage') ||
+          hasPerm('reports_view'),
+      },
+      {
         id: 'receivables',
         label: 'Piutang B2B',
         icon: Landmark,
@@ -497,12 +510,17 @@ export default function App() {
     (po) => po.paymentStatus === 'unpaid'
   ).length;
 
+  const openConsignmentCount = (workspace.consignments || []).filter(
+    (c) => c.status === 'active' || c.status === 'partial'
+  ).length;
+
   const activeNavMeta = allVisibleNav.find((item) => item.id === activeTab);
   const isMasterActive = MASTER_TAB_IDS.includes(activeTab);
 
   const posItem = visibleOperationItems.find((i) => i.id === 'pos');
   const salesItem = visibleOperationItems.find((i) => i.id === 'sales_data');
   const siplahItem = visibleOperationItems.find((i) => i.id === 'siplah');
+  const consignmentItem = visibleOperationItems.find((i) => i.id === 'consignments');
   const purchaseItem = visibleOperationItems.find((i) => i.id === 'purchases');
   const opnameItem = visibleOperationItems.find((i) => i.id === 'stock_opname');
   const labelItem = visibleOperationItems.find((i) => i.id === 'labels');
@@ -511,6 +529,7 @@ export default function App() {
       i.id !== 'pos' &&
       i.id !== 'sales_data' &&
       i.id !== 'siplah' &&
+      i.id !== 'consignments' &&
       i.id !== 'purchases' &&
       i.id !== 'stock_opname' &&
       i.id !== 'labels'
@@ -565,11 +584,12 @@ export default function App() {
 
   const renderSidebarNav = () => (
     <nav className="flex-1 space-y-1.5 overflow-y-auto px-3 py-4">
-      {(posItem || salesItem || siplahItem) && (
+      {(posItem || salesItem || siplahItem || consignmentItem) && (
         <div className="space-y-1 pb-2">
           {posItem && renderNavButton(posItem)}
           {salesItem && renderNavButton(salesItem)}
           {siplahItem && renderNavButton(siplahItem)}
+          {consignmentItem && renderNavButton(consignmentItem, openConsignmentCount)}
         </div>
       )}
 
@@ -1082,6 +1102,30 @@ export default function App() {
                     siplahOrders={workspace.siplahOrders || []}
                     canManage={hasPerm('pos_checkout') || hasPerm('receivables_manage')}
                     canDelete={hasPerm('transactions_void') || hasPerm('receivables_manage')}
+                    onRefreshState={refreshState}
+                  />
+                )}
+
+              {activeTab === 'consignments' &&
+                (hasPerm('pos_checkout') ||
+                  hasPerm('stock_adjust') ||
+                  hasPerm('receivables_manage') ||
+                  hasPerm('reports_view')) && (
+                  <ConsignmentView
+                    store={workspace.store}
+                    branches={allBranches}
+                    activeBranch={activeBranch}
+                    isBranchLocked={isBranchLocked}
+                    operatorName={workspace.user.displayName}
+                    products={workspace.products}
+                    members={workspace.members}
+                    consignments={workspace.consignments || []}
+                    canManage={
+                      hasPerm('pos_checkout') ||
+                      hasPerm('stock_adjust') ||
+                      hasPerm('receivables_manage')
+                    }
+                    canDelete={hasPerm('transactions_void') || hasPerm('stock_adjust')}
                     onRefreshState={refreshState}
                   />
                 )}

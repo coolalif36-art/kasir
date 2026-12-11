@@ -869,6 +869,8 @@ export const StockOpnameView: React.FC<StockOpnameViewProps> = ({
                 <option value="adjustment">Stok Opname</option>
                 <option value="transfer_out">Transfer Keluar Cabang</option>
                 <option value="transfer_in">Transfer Masuk Cabang</option>
+                <option value="consignment_out">Titip Konsinyasi Keluar</option>
+                <option value="consignment_return">Retur Konsinyasi Masuk</option>
                 <option value="void_return">Retur / Void</option>
                 <option value="import">Import Excel</option>
               </select>

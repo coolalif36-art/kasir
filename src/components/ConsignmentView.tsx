@@ -1,0 +1,1809 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  ClipboardCheck,
+  FileText,
+  Package,
+  Plus,
+  Printer,
+  RotateCcw,
+  Search,
+  Store,
+  Trash2,
+  Truck,
+  X,
+} from 'lucide-react';
+import {
+  BranchRecord,
+  CONSIGNMENT_STATUS_LABELS,
+  ConsignmentRecord,
+  ConsignmentStatus,
+  Member,
+  PAYMENT_METHOD_LABELS,
+  PaymentMethod,
+  Product,
+  StoreConfig,
+  getProductBranchStock,
+} from '../types/pos';
+import { formatNumber, formatRupiah } from '../lib/pricing';
+import {
+  bulkDeleteConsignmentsApi,
+  createConsignmentApi,
+  deleteConsignmentApi,
+  settleConsignmentVisitApi,
+  voidConsignmentApi,
+} from '../lib/apiClient';
+import { exportConsignmentPdf } from '../lib/consignmentPdf';
+import {
+  BulkDeleteConfirmModal,
+  BulkSelectionBar,
+  DEFAULT_PAGE_SIZE,
+  TablePagination,
+} from './TablePagination';
+
+interface ConsignmentViewProps {
+  store: StoreConfig;
+  branches: BranchRecord[];
+  activeBranch: BranchRecord;
+  isBranchLocked: boolean;
+  operatorName: string;
+  products: Product[];
+  members: Member[];
+  consignments: ConsignmentRecord[];
+  canManage: boolean;
+  canDelete: boolean;
+  onRefreshState: () => Promise<void>;
+}
+
+interface DraftConsignItem {
+  id: string;
+  productId: string;
+  sku: string;
+  name: string;
+  qty: number;
+  unit: string;
+  baseQtyMultiplier: number;
+  unitPrice: number;
+}
+
+interface VisitDraftRow {
+  soldDelta: number;
+  returnedDelta: number;
+}
+
+function makeLocalId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function formatDateShort(iso?: string): string {
+  if (!iso) return '-';
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[3]}/${m[2]}/${m[1]}`;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString('id-ID', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
+}
+
+function statusBadgeClass(status: ConsignmentStatus): string {
+  switch (status) {
+    case 'active':
+      return 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-900';
+    case 'partial':
+      return 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900';
+    case 'settled':
+      return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900';
+    case 'voided':
+      return 'bg-zinc-100 text-zinc-500 border-zinc-200 dark:bg-zinc-900 dark:text-zinc-400 dark:border-zinc-800';
+  }
+}
+
+export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
+  store,
+  branches,
+  activeBranch,
+  isBranchLocked,
+  operatorName,
+  products,
+  members,
+  consignments,
+  canManage,
+  canDelete,
+  onRefreshState,
+}) => {
+  const [search, setSearch] = useState('');
+  const [salesFilter, setSalesFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | ConsignmentStatus>('all');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [confirmVoidRecord, setConfirmVoidRecord] = useState<ConsignmentRecord | null>(null);
+  const [confirmDeleteRecord, setConfirmDeleteRecord] = useState<ConsignmentRecord | null>(null);
+  const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Create Drop Modal State
+  const [createOpen, setCreateOpen] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [formBranchId, setFormBranchId] = useState(activeBranch.id);
+  const [formDate, setFormDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [formDueDate, setFormDueDate] = useState('');
+  const [formPartnerName, setFormPartnerName] = useState('');
+  const [formPartnerPhone, setFormPartnerPhone] = useState('');
+  const [formPartnerAddress, setFormPartnerAddress] = useState('');
+  const [formPartnerMemberId, setFormPartnerMemberId] = useState('');
+  const [formSalesName, setFormSalesName] = useState('');
+  const [formCommissionPct, setFormCommissionPct] = useState(0);
+  const [formNotes, setFormNotes] = useState('');
+  const [formItems, setFormItems] = useState<DraftConsignItem[]>([]);
+  const [productQuery, setProductQuery] = useState('');
+  const [productPickerOpen, setProductPickerOpen] = useState(false);
+
+  // Visit / Return / Settlement Modal State
+  const [visitTarget, setVisitTarget] = useState<ConsignmentRecord | null>(null);
+  const [visitSaving, setVisitSaving] = useState(false);
+  const [visitError, setVisitError] = useState<string | null>(null);
+  const [visitSalesName, setVisitSalesName] = useState('');
+  const [visitCommissionPct, setVisitCommissionPct] = useState(0);
+  const [visitPaymentReceived, setVisitPaymentReceived] = useState(0);
+  const [visitPaymentMethod, setVisitPaymentMethod] =
+    useState<Exclude<PaymentMethod, 'credit'>>('cash');
+  const [visitNote, setVisitNote] = useState('');
+  const [visitRows, setVisitRows] = useState<Record<string, VisitDraftRow>>({});
+
+  const activeProducts = useMemo(
+    () =>
+      products
+        .filter((p) => p.active)
+        .sort((a, b) => a.name.localeCompare(b.name, 'id')),
+    [products]
+  );
+  const activeBranches = useMemo(() => branches.filter((b) => b.active), [branches]);
+
+  const uniqueSalesNames = useMemo(() => {
+    const set = new Set<string>();
+    consignments.forEach((c) => {
+      if (c.salesName.trim()) set.add(c.salesName.trim());
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'id'));
+  }, [consignments]);
+
+  const knownPartners = useMemo(() => {
+    const map = new Map<string, { name: string; phone: string; address: string; memberId?: string }>();
+    members.forEach((m) => {
+      map.set(m.name.toLowerCase(), {
+        name: m.name,
+        phone: m.phone || '',
+        address: m.address || '',
+        memberId: m.id,
+      });
+    });
+    consignments.forEach((c) => {
+      const key = c.partnerStoreName.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, {
+          name: c.partnerStoreName,
+          phone: c.partnerPhone || '',
+          address: c.partnerAddress || '',
+          memberId: c.partnerMemberId,
+        });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, 'id'));
+  }, [consignments, members]);
+
+  const filteredConsignments = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return consignments.filter((rec) => {
+      if (statusFilter !== 'all' && rec.status !== statusFilter) return false;
+      if (salesFilter !== 'all' && rec.salesName.trim() !== salesFilter) return false;
+      if (!q) return true;
+      return (
+        rec.consignmentNumber.toLowerCase().includes(q) ||
+        rec.partnerStoreName.toLowerCase().includes(q) ||
+        rec.salesName.toLowerCase().includes(q) ||
+        rec.partnerAddress.toLowerCase().includes(q) ||
+        rec.items.some((it) => it.name.toLowerCase().includes(q) || it.sku.toLowerCase().includes(q))
+      );
+    });
+  }, [consignments, search, salesFilter, statusFilter]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [search, salesFilter, statusFilter]);
+
+  useEffect(() => {
+    const valid = new Set(consignments.map((c) => c.id));
+    setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
+  }, [consignments]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredConsignments.length / DEFAULT_PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedRows = useMemo(() => {
+    const start = (safePage - 1) * DEFAULT_PAGE_SIZE;
+    return filteredConsignments.slice(start, start + DEFAULT_PAGE_SIZE);
+  }, [filteredConsignments, safePage]);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allOnPageSelected =
+    paginatedRows.length > 0 && paginatedRows.every((r) => selectedSet.has(r.id));
+  const someOnPageSelected =
+    !allOnPageSelected && paginatedRows.some((r) => selectedSet.has(r.id));
+
+  // KPI Metrics (excluding voided)
+  const kpi = useMemo(() => {
+    const valid = consignments.filter((c) => c.status !== 'voided');
+    const open = valid.filter((c) => c.status === 'active' || c.status === 'partial');
+    const partnerSet = new Set(open.map((c) => c.partnerStoreName.toLowerCase()));
+    const circulatingValue = valid.reduce(
+      (sum, rec) =>
+        sum + rec.items.reduce((s, it) => s + Math.round(it.qtyRemaining * it.unitPrice), 0),
+      0
+    );
+    const circulatingQty = valid.reduce((sum, rec) => sum + rec.totalRemainingQty, 0);
+    const totalSoldValue = valid.reduce((sum, rec) => sum + rec.netReceivableAmount, 0);
+    const totalPaid = valid.reduce((sum, rec) => sum + rec.amountPaid, 0);
+    const totalReturnedQty = valid.reduce((sum, rec) => sum + rec.totalReturnedQty, 0);
+    const totalRemainingPay = valid.reduce((sum, rec) => sum + rec.remainingPayment, 0);
+    return {
+      openCount: open.length,
+      partnerCount: partnerSet.size,
+      circulatingValue,
+      circulatingQty,
+      totalSoldValue,
+      totalPaid,
+      totalReturnedQty,
+      totalRemainingPay,
+    };
+  }, [consignments]);
+
+  const matchedProducts = useMemo(() => {
+    const q = productQuery.trim().toLowerCase();
+    if (!q) return activeProducts.slice(0, 12);
+    return activeProducts
+      .filter(
+        (p) =>
+          p.name.toLowerCase().includes(q) ||
+          p.sku.toLowerCase().includes(q) ||
+          p.barcode.toLowerCase().includes(q) ||
+          p.category.toLowerCase().includes(q)
+      )
+      .slice(0, 14);
+  }, [activeProducts, productQuery]);
+
+  const createTotalQty = useMemo(
+    () => formItems.reduce((sum, it) => sum + (Number(it.qty) || 0), 0),
+    [formItems]
+  );
+  const createTotalValue = useMemo(
+    () => formItems.reduce((sum, it) => sum + Math.round((Number(it.qty) || 0) * (Number(it.unitPrice) || 0)), 0),
+    [formItems]
+  );
+
+  // Live preview for Visit / Settlement modal
+  const visitPreview = useMemo(() => {
+    if (!visitTarget) {
+      return {
+        newSoldQty: 0,
+        newReturnedQty: 0,
+        newReturnedBaseQty: 0,
+        newSoldGross: 0,
+        projectedGross: 0,
+        projectedCommission: 0,
+        projectedNet: 0,
+        projectedRemainingPay: 0,
+        projectedRemainingGoods: 0,
+      };
+    }
+    let newSoldQty = 0;
+    let newReturnedQty = 0;
+    let newReturnedBaseQty = 0;
+    let newSoldGross = 0;
+
+    for (const item of visitTarget.items) {
+      const row = visitRows[item.id] || { soldDelta: 0, returnedDelta: 0 };
+      const s = Math.max(0, Math.round(Number(row.soldDelta) || 0));
+      const r = Math.max(0, Math.round(Number(row.returnedDelta) || 0));
+      newSoldQty += s;
+      newReturnedQty += r;
+      newReturnedBaseQty += r * (item.baseQtyMultiplier || 1);
+      newSoldGross += Math.round(s * item.unitPrice);
+    }
+
+    const projectedGross = visitTarget.grossSoldAmount + newSoldGross;
+    const pct = Math.max(0, Math.min(100, Number(visitCommissionPct) || 0));
+    const projectedCommission = Math.round((projectedGross * pct) / 100);
+    const projectedNet = Math.max(0, projectedGross - projectedCommission);
+    const projectedRemainingPay = Math.max(
+      0,
+      projectedNet - (visitTarget.amountPaid + (Math.max(0, Number(visitPaymentReceived) || 0)))
+    );
+    const projectedRemainingGoods = Math.max(
+      0,
+      visitTarget.totalRemainingQty - newSoldQty - newReturnedQty
+    );
+
+    return {
+      newSoldQty,
+      newReturnedQty,
+      newReturnedBaseQty,
+      newSoldGross,
+      projectedGross,
+      projectedCommission,
+      projectedNet,
+      projectedRemainingPay,
+      projectedRemainingGoods,
+    };
+  }, [visitTarget, visitRows, visitCommissionPct, visitPaymentReceived]);
+
+  const openCreateModal = () => {
+    const today = new Date();
+    const nextCheck = new Date(today.getTime() + 14 * 86400 * 1000);
+    setFormBranchId(activeBranch.id);
+    setFormDate(today.toISOString().slice(0, 10));
+    setFormDueDate(nextCheck.toISOString().slice(0, 10));
+    setFormPartnerName('');
+    setFormPartnerPhone('');
+    setFormPartnerAddress('');
+    setFormPartnerMemberId('');
+    setFormSalesName(uniqueSalesNames[0] || '');
+    setFormCommissionPct(0);
+    setFormNotes('');
+    setFormItems([]);
+    setProductQuery('');
+    setProductPickerOpen(false);
+    setCreateError(null);
+    setCreateOpen(true);
+  };
+
+  const addProductToConsignment = (prod: Product) => {
+    const defaultPrice =
+      prod.priceWholesale > 0
+        ? prod.priceWholesale
+        : prod.priceGold > 0
+          ? prod.priceGold
+          : prod.priceRetail;
+    setFormItems((prev) => {
+      const idx = prev.findIndex(
+        (it) => it.productId === prod.id && it.baseQtyMultiplier === 1
+      );
+      if (idx >= 0) {
+        return prev.map((it, i) => (i === idx ? { ...it, qty: it.qty + 1 } : it));
+      }
+      return [
+        ...prev,
+        {
+          id: makeLocalId('ci'),
+          productId: prod.id,
+          sku: prod.sku,
+          name: prod.name,
+          qty: 1,
+          unit: (prod.unit || 'PCS').toUpperCase(),
+          baseQtyMultiplier: 1,
+          unitPrice: defaultPrice,
+        },
+      ];
+    });
+    setProductQuery('');
+  };
+
+  const handleSaveCreate = async (printAfterSave: boolean) => {
+    setCreating(true);
+    setCreateError(null);
+    try {
+      const { consignment } = await createConsignmentApi({
+        branchId: isBranchLocked ? activeBranch.id : formBranchId,
+        consignmentDate: formDate,
+        dueDate: formDueDate || undefined,
+        partnerStoreName: formPartnerName.trim(),
+        partnerPhone: formPartnerPhone.trim(),
+        partnerAddress: formPartnerAddress.trim(),
+        partnerMemberId: formPartnerMemberId || undefined,
+        salesName: formSalesName.trim(),
+        commissionPercent: formCommissionPct,
+        notes: formNotes.trim(),
+        items: formItems.map((it) => ({
+          productId: it.productId,
+          qtyConsigned: it.qty,
+          unit: it.unit,
+          baseQtyMultiplier: it.baseQtyMultiplier,
+          unitPrice: it.unitPrice,
+        })),
+      });
+      await onRefreshState();
+      setCreateOpen(false);
+      setNotice({
+        type: 'ok',
+        text: `Titipan ${consignment.consignmentNumber} ke ${consignment.partnerStoreName} (Sales: ${consignment.salesName}) disimpan & stok cabang otomatis terpotong.`,
+      });
+      if (printAfterSave) {
+        exportConsignmentPdf(store, consignment, 'delivery');
+      }
+    } catch (err) {
+      setCreateError(err instanceof Error ? err.message : 'Gagal menyimpan titipan konsinyasi.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const openVisitModal = (rec: ConsignmentRecord) => {
+    const initialRows: Record<string, VisitDraftRow> = {};
+    rec.items.forEach((it) => {
+      initialRows[it.id] = { soldDelta: 0, returnedDelta: 0 };
+    });
+    setVisitTarget(rec);
+    setVisitRows(initialRows);
+    setVisitSalesName(rec.salesName || operatorName);
+    setVisitCommissionPct(rec.commissionPercent || 0);
+    setVisitPaymentReceived(0);
+    setVisitPaymentMethod('cash');
+    setVisitNote('');
+    setVisitError(null);
+  };
+
+  const applyQuickReturnAllRemaining = () => {
+    if (!visitTarget) return;
+    const next: Record<string, VisitDraftRow> = {};
+    visitTarget.items.forEach((it) => {
+      next[it.id] = { soldDelta: 0, returnedDelta: it.qtyRemaining };
+    });
+    setVisitRows(next);
+  };
+
+  const applyQuickSoldAllRemaining = () => {
+    if (!visitTarget) return;
+    const next: Record<string, VisitDraftRow> = {};
+    visitTarget.items.forEach((it) => {
+      next[it.id] = { soldDelta: it.qtyRemaining, returnedDelta: 0 };
+    });
+    setVisitRows(next);
+  };
+
+  const handleSaveVisit = async (printSettlementPdf: boolean) => {
+    if (!visitTarget) return;
+    setVisitSaving(true);
+    setVisitError(null);
+    try {
+      const itemUpdates = visitTarget.items.map((it) => ({
+        itemId: it.id,
+        soldDelta: visitRows[it.id]?.soldDelta || 0,
+        returnedDelta: visitRows[it.id]?.returnedDelta || 0,
+      }));
+      const { consignment, restoredBaseQty } = await settleConsignmentVisitApi(visitTarget.id, {
+        salesName: visitSalesName.trim() || visitTarget.salesName,
+        commissionPercent: visitCommissionPct,
+        paymentReceived: visitPaymentReceived,
+        paymentMethod: visitPaymentMethod,
+        note: visitNote.trim(),
+        itemUpdates,
+      });
+      await onRefreshState();
+      setVisitTarget(null);
+      const returnMsg =
+        restoredBaseQty > 0
+          ? ` ${formatNumber(restoredBaseQty)} unit barang kembali otomatis masuk ke stok cabang.`
+          : '';
+      setNotice({
+        type: 'ok',
+        text: `Kunjungan sales untuk ${consignment.partnerStoreName} (${consignment.consignmentNumber}) tercatat.${returnMsg}`,
+      });
+      if (printSettlementPdf) {
+        exportConsignmentPdf(store, consignment, 'settlement');
+      }
+    } catch (err) {
+      setVisitError(
+        err instanceof Error ? err.message : 'Gagal menyimpan laporan kunjungan konsinyasi.'
+      );
+    } finally {
+      setVisitSaving(false);
+    }
+  };
+
+  const handleConfirmVoid = async () => {
+    if (!confirmVoidRecord) return;
+    try {
+      const { consignment, restoredBaseQty } = await voidConsignmentApi(confirmVoidRecord.id);
+      setConfirmVoidRecord(null);
+      await onRefreshState();
+      setNotice({
+        type: 'ok',
+        text: `Nota ${consignment.consignmentNumber} dibatalkan & ${formatNumber(restoredBaseQty)} unit sisa titipan dikembalikan ke stok toko.`,
+      });
+    } catch (err) {
+      setConfirmVoidRecord(null);
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal membatalkan nota konsinyasi.',
+      });
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmDeleteRecord) return;
+    try {
+      await deleteConsignmentApi(confirmDeleteRecord.id);
+      setConfirmDeleteRecord(null);
+      await onRefreshState();
+      setNotice({
+        type: 'ok',
+        text: `Nota konsinyasi ${confirmDeleteRecord.consignmentNumber} dihapus (sisa barang otomatis dikembalikan ke stok toko).`,
+      });
+    } catch (err) {
+      setConfirmDeleteRecord(null);
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus nota konsinyasi.',
+      });
+    }
+  };
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSelectPage = () => {
+    const pageIds = paginatedRows.map((r) => r.id);
+    if (allOnPageSelected) {
+      const set = new Set(pageIds);
+      setSelectedIds((prev) => prev.filter((id) => !set.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...pageIds])));
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkDeleting(true);
+    try {
+      const res = await bulkDeleteConsignmentsApi(selectedIds);
+      setSelectedIds([]);
+      setBulkConfirmOpen(false);
+      await onRefreshState();
+      setNotice({
+        type: 'ok',
+        text: `${formatNumber(res.deletedCount)} nota konsinyasi dihapus dan seluruh sisa titipan dikembalikan ke stok toko.`,
+      });
+    } catch (err) {
+      setBulkConfirmOpen(false);
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus nota konsinyasi terpilih.',
+      });
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-zinc-900 dark:text-zinc-100 font-[var(--font-display)]">
+            Konsinyasi / Titip Jual Toko Mitra
+          </h1>
+          <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
+            Catat titipan aksesoris &amp; barang yang diantar sales ke toko-toko kecil. Stok otomatis keluar saat dititipkan dan barang yang kembali otomatis masuk stok lagi.
+          </p>
+        </div>
+
+        {canManage && (
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="inline-flex items-center gap-2 rounded-xl bg-brand-700 hover:bg-brand-800 px-4 py-2 text-xs font-semibold text-white whitespace-nowrap cursor-pointer self-start sm:self-auto"
+          >
+            <Plus className="h-4 w-4" />
+            Titip Barang Baru (Drop Sales)
+          </button>
+        )}
+      </div>
+
+      {notice && (
+        <div
+          className={`rounded-xl border px-4 py-3 text-xs sm:text-sm flex items-center justify-between gap-3 ${
+            notice.type === 'ok'
+              ? 'border-brand-200 dark:border-brand-800 bg-brand-50 dark:bg-brand-900/30 text-brand-800 dark:text-brand-200'
+              : 'border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+          }`}
+        >
+          <span>{notice.text}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="opacity-70 hover:opacity-100 cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-4">
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">Nota Titip Berjalan</p>
+          <p className="text-2xl font-bold font-mono tabular-nums text-zinc-900 dark:text-zinc-100 mt-1">
+            {formatNumber(kpi.openCount)}
+          </p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
+            Di {formatNumber(kpi.partnerCount)} toko mitra aktif
+          </p>
+        </div>
+
+        <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-4">
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">Nilai Barang Beredar</p>
+          <p className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-brand-700 dark:text-brand-500 mt-1 truncate">
+            {formatRupiah(kpi.circulatingValue)}
+          </p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 font-mono tabular-nums">
+            Sisa {formatNumber(kpi.circulatingQty)} item di toko mitra
+          </p>
+        </div>
+
+        <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-4">
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">Terjual &amp; Setoran Masuk</p>
+          <p className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1 truncate">
+            {formatRupiah(kpi.totalPaid)}
+          </p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 font-mono tabular-nums truncate">
+            Hak setoran: {formatRupiah(kpi.totalSoldValue)}
+          </p>
+        </div>
+
+        <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-4">
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">Retur Masuk &amp; Sisa Tagihan</p>
+          <p className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400 mt-1 truncate">
+            {formatRupiah(kpi.totalRemainingPay)}
+          </p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 font-mono tabular-nums">
+            Kembali ke stok: {formatNumber(kpi.totalReturnedQty)} item
+          </p>
+        </div>
+      </div>
+
+      {/* Filters */}
+      <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-4 space-y-3">
+        <div className="flex flex-col md:flex-row gap-3">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cari nama toko mitra, nama sales, nomor nota, atau nama barang..."
+              className="w-full pl-9 pr-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-xl focus:outline-none focus:border-brand-600"
+            />
+          </div>
+
+          <select
+            value={salesFilter}
+            onChange={(e) => setSalesFilter(e.target.value)}
+            className="px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-xl focus:outline-none focus:border-brand-600"
+          >
+            <option value="all">Semua Sales Pengantar</option>
+            {uniqueSalesNames.map((s) => (
+              <option key={s} value={s}>
+                Sales: {s}
+              </option>
+            ))}
+          </select>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(['all', 'active', 'partial', 'settled', 'voided'] as const).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setStatusFilter(st)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                  statusFilter === st
+                    ? 'bg-brand-700 text-white'
+                    : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800'
+                }`}
+              >
+                {st === 'all' ? 'Semua' : CONSIGNMENT_STATUS_LABELS[st]}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {canDelete && (
+          <BulkSelectionBar
+            selectedCount={selectedIds.length}
+            totalSelectableCount={filteredConsignments.length}
+            allOnPageSelected={allOnPageSelected}
+            itemLabel="nota konsinyasi"
+            deleting={bulkDeleting}
+            onSelectAllFiltered={() => setSelectedIds(filteredConsignments.map((r) => r.id))}
+            onClearSelection={() => setSelectedIds([])}
+            onRequestDelete={() => setBulkConfirmOpen(true)}
+          />
+        )}
+      </div>
+
+      {/* Consignment Table */}
+      <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="bg-zinc-50/90 dark:bg-zinc-900/70 border-b border-zinc-200/90 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400">
+                {canDelete && (
+                  <th className="py-3 px-3 w-9 text-center">
+                    <input
+                      type="checkbox"
+                      checked={allOnPageSelected}
+                      ref={(el) => {
+                        if (el) el.indeterminate = someOnPageSelected;
+                      }}
+                      onChange={toggleSelectPage}
+                      className="h-4 w-4 rounded border-zinc-300 text-brand-700 cursor-pointer"
+                    />
+                  </th>
+                )}
+                <th className="py-3 px-3">Nota &amp; Tanggal</th>
+                <th className="py-3 px-3">Toko Mitra &amp; Sales</th>
+                <th className="py-3 px-3 text-center">Titip / Laku / Kembali / Sisa</th>
+                <th className="py-3 px-3 text-right">Hak Setoran &amp; Sisa Bayar</th>
+                <th className="py-3 px-3 text-center">Status</th>
+                <th className="py-3 px-3 text-right">Aksi</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+              {paginatedRows.length === 0 ? (
+                <tr>
+                  <td colSpan={canDelete ? 7 : 6} className="py-12 px-4 text-center text-zinc-500">
+                    <Store className="w-8 h-8 mx-auto mb-2 text-zinc-300 dark:text-zinc-700" />
+                    <p className="font-medium text-zinc-700 dark:text-zinc-300">
+                      Belum ada data konsinyasi / titip jual.
+                    </p>
+                    <p className="text-xs mt-1">
+                      Klik &ldquo;Titip Barang Baru (Drop Sales)&rdquo; untuk mencatat barang titipan yang diantar sales ke toko kecil.
+                    </p>
+                  </td>
+                </tr>
+              ) : (
+                paginatedRows.map((rec) => (
+                  <tr
+                    key={rec.id}
+                    className={`hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40 ${
+                      selectedSet.has(rec.id) ? 'bg-brand-50/40 dark:bg-brand-950/20' : ''
+                    }`}
+                  >
+                    {canDelete && (
+                      <td className="py-3 px-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={selectedSet.has(rec.id)}
+                          onChange={() => toggleSelectOne(rec.id)}
+                          className="h-4 w-4 rounded border-zinc-300 text-brand-700 cursor-pointer"
+                        />
+                      </td>
+                    )}
+                    <td className="py-3 px-3 align-top">
+                      <div className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+                        {rec.consignmentNumber}
+                      </div>
+                      <div className="text-[11px] text-zinc-500 mt-0.5 font-mono">
+                        Titip: {formatDateShort(rec.consignmentDate)}
+                        {rec.dueDate ? ` · Cek: ${formatDateShort(rec.dueDate)}` : ''}
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        {rec.branchName} · {rec.items.length} jenis barang
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 align-top">
+                      <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                        {rec.partnerStoreName}
+                      </div>
+                      <div className="text-[11px] text-brand-700 dark:text-brand-400 font-medium mt-0.5 flex items-center gap-1">
+                        <Truck className="w-3 h-3 shrink-0" />
+                        <span>Sales: {rec.salesName}</span>
+                      </div>
+                      {(rec.partnerAddress || rec.partnerPhone) && (
+                        <div className="text-[11px] text-zinc-500 mt-0.5 truncate max-w-[220px]">
+                          {[rec.partnerPhone, rec.partnerAddress].filter(Boolean).join(' · ')}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-3 align-top">
+                      <div className="flex items-center justify-center gap-1.5 font-mono tabular-nums text-[11px]">
+                        <span className="px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
+                          Titip {formatNumber(rec.totalConsignedQty)}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300">
+                          Laku {formatNumber(rec.totalSoldQty)}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300">
+                          Retur {formatNumber(rec.totalReturnedQty)}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 font-semibold">
+                          Sisa {formatNumber(rec.totalRemainingQty)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-zinc-400 text-center mt-1 font-mono tabular-nums">
+                        Nilai titip awal: {formatRupiah(rec.totalConsignedValue)}
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 align-top text-right font-mono tabular-nums">
+                      <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                        {formatRupiah(rec.netReceivableAmount)}
+                      </div>
+                      <div className="text-[11px] text-emerald-600 dark:text-emerald-400 mt-0.5">
+                        Disetor: {formatRupiah(rec.amountPaid)}
+                      </div>
+                      {rec.remainingPayment > 0 && (
+                        <div className="text-[11px] text-amber-700 dark:text-amber-400 font-semibold mt-0.5">
+                          Kurang: {formatRupiah(rec.remainingPayment)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-3 align-top text-center">
+                      <span
+                        className={`inline-flex items-center px-2.5 py-0.5 rounded-md border text-[11px] font-semibold ${statusBadgeClass(
+                          rec.status
+                        )}`}
+                      >
+                        {CONSIGNMENT_STATUS_LABELS[rec.status]}
+                      </span>
+                      {rec.visitLogs.length > 0 && (
+                        <div className="text-[10px] text-zinc-400 mt-1">
+                          {rec.visitLogs.length}× kunjungan sales
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-3 align-top text-right">
+                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                        {canManage && rec.status !== 'voided' && (
+                          <button
+                            type="button"
+                            onClick={() => openVisitModal(rec)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-brand-700 hover:bg-brand-800 text-white text-[11px] font-semibold cursor-pointer"
+                            title="Catat barang laku, retur kembali masuk stok, dan setoran sales"
+                          >
+                            <ClipboardCheck className="w-3.5 h-3.5" />
+                            <span>Cek / Retur</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => exportConsignmentPdf(store, rec, 'delivery')}
+                          className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                          title="Cetak Surat Titip Barang (PDF)"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => exportConsignmentPdf(store, rec, 'settlement')}
+                          className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                          title="Cetak Rekap Laku, Retur & Setoran (PDF)"
+                        >
+                          <FileText className="w-3.5 h-3.5" />
+                        </button>
+                        {canDelete && rec.status !== 'voided' && rec.totalRemainingQty > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmVoidRecord(rec)}
+                            className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
+                            title="Batalkan nota & kembalikan sisa barang ke stok"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {canDelete && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteRecord(rec)}
+                            className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                            title="Hapus nota konsinyasi"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <TablePagination
+          currentPage={safePage}
+          totalItems={filteredConsignments.length}
+          pageSize={DEFAULT_PAGE_SIZE}
+          onPageChange={setCurrentPage}
+          itemLabel="nota konsinyasi"
+        />
+      </div>
+
+      {/* MODAL 1: BUAT TITIPAN BARANG BARU (DROP SALES) */}
+      {createOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+          <div className="bg-white dark:bg-[#121620] border border-zinc-200 dark:border-zinc-800 rounded-2xl w-full max-w-4xl max-h-[92vh] flex flex-col shadow-2xl">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
+              <div>
+                <h2 className="text-base font-bold text-zinc-900 dark:text-zinc-100">
+                  Buat Surat Titip Barang Konsinyasi (Drop Sales)
+                </h2>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  Pilih barang dari Master Data. Begitu disimpan, stok cabang otomatis keluar sebagai titipan konsinyasi.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCreateOpen(false)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-5 flex-1">
+              {createError && (
+                <div className="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+                  {createError}
+                </div>
+              )}
+
+              {/* Partner & Sales Metadata */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                    Nama Toko Mitra / Toko Kecil *
+                  </label>
+                  <input
+                    list="consign-known-partners"
+                    value={formPartnerName}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setFormPartnerName(val);
+                      const matched = knownPartners.find(
+                        (kp) => kp.name.toLowerCase() === val.trim().toLowerCase()
+                      );
+                      if (matched) {
+                        if (!formPartnerPhone) setFormPartnerPhone(matched.phone);
+                        if (!formPartnerAddress) setFormPartnerAddress(matched.address);
+                        setFormPartnerMemberId(matched.memberId || '');
+                      } else {
+                        setFormPartnerMemberId('');
+                      }
+                    }}
+                    placeholder="Contoh: Toko Berkah Jaya / Warung Bu Siti"
+                    className="w-full px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
+                  />
+                  <datalist id="consign-known-partners">
+                    {knownPartners.map((kp) => (
+                      <option key={kp.name} value={kp.name} />
+                    ))}
+                  </datalist>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                    Nama Sales Pengantar *
+                  </label>
+                  <input
+                    list="consign-known-sales"
+                    value={formSalesName}
+                    onChange={(e) => setFormSalesName(e.target.value)}
+                    placeholder="Contoh: Andi / Rizki"
+                    className="w-full px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
+                  />
+                  <datalist id="consign-known-sales">
+                    {uniqueSalesNames.map((s) => (
+                      <option key={s} value={s} />
+                    ))}
+                  </datalist>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                    Cabang Pengeluaran Stok
+                  </label>
+                  <select
+                    disabled={isBranchLocked}
+                    value={formBranchId}
+                    onChange={(e) => setFormBranchId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600 disabled:opacity-60"
+                  >
+                    {activeBranches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name} ({b.code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                    No. HP / WhatsApp Toko Mitra
+                  </label>
+                  <input
+                    value={formPartnerPhone}
+                    onChange={(e) => setFormPartnerPhone(e.target.value)}
+                    placeholder="08xxxxxxxxxx"
+                    className="w-full px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
+                  />
+                </div>
+
+                <div className="space-y-1 sm:col-span-2">
+                  <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                    Alamat / Lokasi Toko Mitra
+                  </label>
+                  <input
+                    value={formPartnerAddress}
+                    onChange={(e) => setFormPartnerAddress(e.target.value)}
+                    placeholder="Pasar / Jalan / Desa..."
+                    className="w-full px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                    Tanggal Titip
+                  </label>
+                  <input
+                    type="date"
+                    value={formDate}
+                    onChange={(e) => setFormDate(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                    Jadwal Cek / Tarik Berikutnya
+                  </label>
+                  <input
+                    type="date"
+                    value={formDueDate}
+                    onChange={(e) => setFormDueDate(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                    Komisi Toko Mitra (%) — Opsional
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="0.5"
+                    value={formCommissionPct || ''}
+                    onChange={(e) => setFormCommissionPct(Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
+                    placeholder="0 (jika harga sudah nett)"
+                    className="w-full px-3 py-2 text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
+                  />
+                </div>
+              </div>
+
+              {/* Master Data Product Picker */}
+              <div className="border-t border-zinc-200/90 dark:border-zinc-800 pt-4 space-y-3">
+                <div>
+                  <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+                    Daftar Barang Dititipkan (Dari Master Data)
+                  </h3>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Klik atau cari produk aksesoris/ATK dari Master Data. Stok cabang otomatis berkurang sesuai jumlah titipan.
+                  </p>
+                </div>
+
+                <div className="relative">
+                  <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={productQuery}
+                    onFocus={() => setProductPickerOpen(true)}
+                    onBlur={() => {
+                      window.setTimeout(() => setProductPickerOpen(false), 160);
+                    }}
+                    onChange={(e) => {
+                      setProductQuery(e.target.value);
+                      setProductPickerOpen(true);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && matchedProducts.length > 0) {
+                        e.preventDefault();
+                        addProductToConsignment(matchedProducts[0]);
+                        setProductPickerOpen(false);
+                      }
+                    }}
+                    placeholder="Klik atau ketik nama aksesoris / barang / SKU / barcode dari Master Data..."
+                    className="w-full pl-9 pr-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-xl focus:outline-none focus:border-brand-600"
+                  />
+                  {productPickerOpen && (
+                    <div className="absolute left-0 right-0 top-full mt-1 z-20 max-h-60 overflow-y-auto rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#121620] shadow-lg divide-y divide-zinc-100 dark:divide-zinc-800">
+                      {matchedProducts.length === 0 ? (
+                        <div className="px-3.5 py-3 text-xs text-zinc-500">
+                          Barang tidak ditemukan di Master Data.
+                        </div>
+                      ) : (
+                        matchedProducts.map((p) => {
+                          const branchStock = getProductBranchStock(p, formBranchId);
+                          const price =
+                            p.priceWholesale > 0
+                              ? p.priceWholesale
+                              : p.priceGold > 0
+                                ? p.priceGold
+                                : p.priceRetail;
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                addProductToConsignment(p);
+                                setProductPickerOpen(false);
+                              }}
+                              className="w-full px-3.5 py-2 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800/70 flex items-center justify-between gap-3 cursor-pointer"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                                  {p.name}
+                                </div>
+                                <div className="text-[11px] text-zinc-500 font-mono">
+                                  {p.sku} · Stok Cabang: {formatNumber(branchStock)} {p.unit}
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0 font-mono text-xs font-semibold text-brand-700 dark:text-brand-400">
+                                {formatRupiah(price)}/{p.unit}
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto border border-zinc-200/90 dark:border-zinc-800 rounded-xl">
+                  {formItems.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                      Belum ada barang dipilih. Klik kotak pencarian Master Data di atas untuk memilih aksesoris atau barang titipan.
+                    </div>
+                  ) : (
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-zinc-50 dark:bg-zinc-900/70 border-b border-zinc-200/90 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400">
+                          <th className="py-2 px-2.5 w-8 text-center">No</th>
+                          <th className="py-2 px-2">Nama Barang (Master Data)</th>
+                          <th className="py-2 px-2 w-20 text-center">Qty Titip</th>
+                          <th className="py-2 px-2 w-28">Satuan</th>
+                          <th className="py-2 px-2 w-32 text-right">Harga Titip (Rp)</th>
+                          <th className="py-2 px-2 w-28 text-right">Nilai Titip</th>
+                          <th className="py-2 px-2 w-9" />
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                        {formItems.map((item, idx) => {
+                          const prod = products.find((p) => p.id === item.productId);
+                          const avail = prod ? getProductBranchStock(prod, formBranchId) : 0;
+                          const needed = item.qty * item.baseQtyMultiplier;
+                          const projected = avail - needed;
+                          const insufficient = needed > avail;
+                          return (
+                            <tr key={item.id}>
+                              <td className="py-2 px-2.5 text-center font-mono text-zinc-500">
+                                {idx + 1}
+                              </td>
+                              <td className="py-2 px-2">
+                                <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                                  {item.name}
+                                </div>
+                                <div
+                                  className={`text-[10px] font-mono flex items-center gap-1 mt-0.5 ${
+                                    insufficient
+                                      ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                                      : 'text-zinc-500'
+                                  }`}
+                                >
+                                  <Package className="w-3 h-3 text-brand-600 shrink-0" />
+                                  <span>
+                                    {item.sku} · Stok: {formatNumber(avail)} → Sisa:{' '}
+                                    {formatNumber(projected)} {prod?.unit || item.unit}
+                                    {insufficient ? ' (Stok tidak cukup!)' : ''}
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="py-1.5 px-2">
+                                <input
+                                  type="number"
+                                  min={1}
+                                  value={item.qty}
+                                  onChange={(e) =>
+                                    setFormItems((prev) =>
+                                      prev.map((row) =>
+                                        row.id === item.id
+                                          ? { ...row, qty: Math.max(1, Number(e.target.value) || 1) }
+                                          : row
+                                      )
+                                    )
+                                  }
+                                  className="w-full px-2 py-1.5 text-center font-mono tabular-nums text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg"
+                                />
+                              </td>
+                              <td className="py-1.5 px-2">
+                                {prod && prod.packUnit && (prod.packConversion || 0) > 1 ? (
+                                  <select
+                                    value={item.baseQtyMultiplier > 1 ? 'pack' : 'base'}
+                                    onChange={(e) => {
+                                      const usePack = e.target.value === 'pack';
+                                      const conv = prod.packConversion || 1;
+                                      const basePrice =
+                                        prod.priceWholesale > 0
+                                          ? prod.priceWholesale
+                                          : prod.priceGold > 0
+                                            ? prod.priceGold
+                                            : prod.priceRetail;
+                                      setFormItems((prev) =>
+                                        prev.map((row) =>
+                                          row.id === item.id
+                                            ? {
+                                                ...row,
+                                                unit: (usePack
+                                                  ? prod.packUnit || prod.unit
+                                                  : prod.unit
+                                                ).toUpperCase(),
+                                                baseQtyMultiplier: usePack ? conv : 1,
+                                                unitPrice: usePack ? basePrice * conv : basePrice,
+                                              }
+                                            : row
+                                        )
+                                      );
+                                    }}
+                                    className="w-full px-2 py-1.5 text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg"
+                                  >
+                                    <option value="base">{(prod.unit || 'PCS').toUpperCase()}</option>
+                                    <option value="pack">
+                                      {prod.packUnit.toUpperCase()} (×{prod.packConversion})
+                                    </option>
+                                  </select>
+                                ) : (
+                                  <span className="font-mono text-zinc-600 dark:text-zinc-300 px-1">
+                                    {item.unit}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-1.5 px-2">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  value={item.unitPrice || ''}
+                                  onChange={(e) =>
+                                    setFormItems((prev) =>
+                                      prev.map((row) =>
+                                        row.id === item.id
+                                          ? {
+                                              ...row,
+                                              unitPrice: Math.max(0, Number(e.target.value) || 0),
+                                            }
+                                          : row
+                                      )
+                                    )
+                                  }
+                                  className="w-full px-2 py-1.5 text-right font-mono tabular-nums text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg"
+                                />
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                                {formatNumber(item.qty * item.unitPrice)}
+                              </td>
+                              <td className="py-1.5 px-2 text-center">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setFormItems((prev) => prev.filter((r) => r.id !== item.id))
+                                  }
+                                  className="p-1 text-zinc-400 hover:text-rose-600 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs bg-zinc-50 dark:bg-zinc-900/50 border border-zinc-200/80 dark:border-zinc-800 rounded-xl px-3.5 py-2.5">
+                  <input
+                    value={formNotes}
+                    onChange={(e) => setFormNotes(e.target.value)}
+                    placeholder="Catatan titipan (opsional, mis. display rak aksesoris depan)..."
+                    className="flex-1 bg-transparent text-xs text-zinc-700 dark:text-zinc-300 focus:outline-none"
+                  />
+                  <div className="font-mono tabular-nums font-bold text-zinc-900 dark:text-zinc-100 shrink-0">
+                    Total {formatNumber(createTotalQty)} item · {formatRupiah(createTotalValue)}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCreateOpen(false)}
+                className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={creating}
+                onClick={() => handleSaveCreate(false)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold hover:opacity-90 disabled:opacity-60 cursor-pointer"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {creating ? 'Menyimpan...' : 'Simpan & Potong Stok'}
+              </button>
+              <button
+                type="button"
+                disabled={creating}
+                onClick={() => handleSaveCreate(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand-700 hover:bg-brand-800 text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Simpan &amp; Cetak Surat Titip
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 2: KUNJUNGAN SALES — CATAT LAKU, BARANG KEMBALI MASUK STOK & SETORAN */}
+      {visitTarget && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+          <div className="bg-white dark:bg-[#121620] border border-zinc-200 dark:border-zinc-800 rounded-2xl w-full max-w-4xl max-h-[92vh] flex flex-col shadow-2xl">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
+              <div>
+                <h2 className="text-base font-bold text-zinc-900 dark:text-zinc-100">
+                  Cek Kunjungan Sales: {visitTarget.partnerStoreName}
+                </h2>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5 font-mono">
+                  {visitTarget.consignmentNumber} · Titip {formatDateShort(visitTarget.consignmentDate)} · Cabang {visitTarget.branchName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVisitTarget(null)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-5 flex-1">
+              {visitError && (
+                <div className="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+                  {visitError}
+                </div>
+              )}
+
+              {/* Quick actions */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-zinc-600 dark:text-zinc-400">
+                  Masukkan jumlah barang yang <strong>laku</strong> dan yang <strong>kembali (retur)</strong> saat kunjungan ini. Barang kembali otomatis masuk stok cabang lagi.
+                </p>
+                {visitTarget.totalRemainingQty > 0 && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={applyQuickReturnAllRemaining}
+                      className="px-2.5 py-1.5 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30 text-sky-700 dark:text-sky-300 text-xs font-semibold hover:bg-sky-100 dark:hover:bg-sky-900/40 cursor-pointer"
+                    >
+                      Tarik Semua Sisa ke Stok
+                    </button>
+                    <button
+                      type="button"
+                      onClick={applyQuickSoldAllRemaining}
+                      className="px-2.5 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/40 cursor-pointer"
+                    >
+                      Laku Semua Sisa
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Items breakdown table */}
+              <div className="overflow-x-auto border border-zinc-200/90 dark:border-zinc-800 rounded-xl">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-zinc-50 dark:bg-zinc-900/70 border-b border-zinc-200/90 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400">
+                      <th className="py-2.5 px-2.5">Nama Barang</th>
+                      <th className="py-2.5 px-2 w-14 text-center">Titip</th>
+                      <th className="py-2.5 px-2 w-16 text-center">Sdh Laku</th>
+                      <th className="py-2.5 px-2 w-16 text-center">Sdh Retur</th>
+                      <th className="py-2.5 px-2 w-16 text-center">Sisa</th>
+                      <th className="py-2.5 px-2 w-24 text-center text-emerald-700 dark:text-emerald-400">
+                        + Laku Baru
+                      </th>
+                      <th className="py-2.5 px-2 w-28 text-center text-sky-700 dark:text-sky-400">
+                        + Kembali (Stok)
+                      </th>
+                      <th className="py-2.5 px-2 w-24 text-right">Harga</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                    {visitTarget.items.map((item) => {
+                      const draft = visitRows[item.id] || { soldDelta: 0, returnedDelta: 0 };
+                      const overLimit = draft.soldDelta + draft.returnedDelta > item.qtyRemaining;
+                      return (
+                        <tr key={item.id}>
+                          <td className="py-2 px-2.5">
+                            <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                              {item.name}
+                            </div>
+                            <div className="text-[10px] font-mono text-zinc-500">
+                              {item.sku} · {item.unit}
+                              {item.baseQtyMultiplier > 1 ? ` (×${item.baseQtyMultiplier})` : ''}
+                            </div>
+                          </td>
+                          <td className="py-2 px-2 text-center font-mono">
+                            {formatNumber(item.qtyConsigned)}
+                          </td>
+                          <td className="py-2 px-2 text-center font-mono text-emerald-600 dark:text-emerald-400">
+                            {formatNumber(item.qtySold)}
+                          </td>
+                          <td className="py-2 px-2 text-center font-mono text-sky-600 dark:text-sky-400">
+                            {formatNumber(item.qtyReturned)}
+                          </td>
+                          <td className="py-2 px-2 text-center font-mono font-bold text-amber-700 dark:text-amber-400">
+                            {formatNumber(item.qtyRemaining)}
+                          </td>
+                          <td className="py-1.5 px-2">
+                            <input
+                              type="number"
+                              min={0}
+                              max={item.qtyRemaining}
+                              disabled={item.qtyRemaining === 0}
+                              value={draft.soldDelta || ''}
+                              onChange={(e) => {
+                                const val = Math.max(0, Number(e.target.value) || 0);
+                                setVisitRows((prev) => ({
+                                  ...prev,
+                                  [item.id]: {
+                                    soldDelta: val,
+                                    returnedDelta: prev[item.id]?.returnedDelta || 0,
+                                  },
+                                }));
+                              }}
+                              placeholder="0"
+                              className={`w-full px-2 py-1.5 text-center font-mono tabular-nums text-xs bg-white dark:bg-zinc-900 border rounded-lg disabled:opacity-40 ${
+                                overLimit
+                                  ? 'border-rose-500 text-rose-600'
+                                  : 'border-emerald-300 dark:border-emerald-800'
+                              }`}
+                            />
+                          </td>
+                          <td className="py-1.5 px-2">
+                            <input
+                              type="number"
+                              min={0}
+                              max={item.qtyRemaining}
+                              disabled={item.qtyRemaining === 0}
+                              value={draft.returnedDelta || ''}
+                              onChange={(e) => {
+                                const val = Math.max(0, Number(e.target.value) || 0);
+                                setVisitRows((prev) => ({
+                                  ...prev,
+                                  [item.id]: {
+                                    soldDelta: prev[item.id]?.soldDelta || 0,
+                                    returnedDelta: val,
+                                  },
+                                }));
+                              }}
+                              placeholder="0"
+                              className={`w-full px-2 py-1.5 text-center font-mono tabular-nums text-xs bg-white dark:bg-zinc-900 border rounded-lg disabled:opacity-40 ${
+                                overLimit
+                                  ? 'border-rose-500 text-rose-600'
+                                  : 'border-sky-300 dark:border-sky-800'
+                              }`}
+                            />
+                          </td>
+                          <td className="py-2 px-2 text-right font-mono tabular-nums text-zinc-700 dark:text-zinc-300">
+                            {formatNumber(item.unitPrice)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {visitPreview.newReturnedBaseQty > 0 && (
+                <div className="rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30 px-3.5 py-2.5 text-xs text-sky-900 dark:text-sky-200 flex items-center gap-2">
+                  <RotateCcw className="w-4 h-4 shrink-0 text-sky-600 dark:text-sky-400" />
+                  <span>
+                    <strong>{formatNumber(visitPreview.newReturnedBaseQty)} unit</strong> barang
+                    kembali akan otomatis ditambahkan kembali ke stok cabang{' '}
+                    <strong>{visitTarget.branchName}</strong> &amp; tercatat di Mutasi Stok.
+                  </span>
+                </div>
+              )}
+
+              {/* Payment & Settlement Summary */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                      Sales yang Berkunjung / Menarik
+                    </label>
+                    <input
+                      value={visitSalesName}
+                      onChange={(e) => setVisitSalesName(e.target.value)}
+                      className="w-full px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                      Komisi Toko Mitra (%)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step="0.5"
+                      value={visitCommissionPct || ''}
+                      onChange={(e) =>
+                        setVisitCommissionPct(Math.max(0, Math.min(100, Number(e.target.value) || 0)))
+                      }
+                      placeholder="0"
+                      className="w-full px-3 py-2 text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                        Setoran Uang Diterima (Rp)
+                      </label>
+                      {visitPreview.projectedNet - visitTarget.amountPaid > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setVisitPaymentReceived(
+                              Math.max(0, visitPreview.projectedNet - visitTarget.amountPaid)
+                            )
+                          }
+                          className="text-[11px] font-semibold text-brand-700 dark:text-brand-400 hover:underline cursor-pointer"
+                        >
+                          Bayar Pas ({formatNumber(Math.max(0, visitPreview.projectedNet - visitTarget.amountPaid))})
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="number"
+                      min={0}
+                      value={visitPaymentReceived || ''}
+                      onChange={(e) =>
+                        setVisitPaymentReceived(Math.max(0, Number(e.target.value) || 0))
+                      }
+                      placeholder="0"
+                      className="w-full px-3 py-2 text-xs font-mono text-right bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                      Metode Setoran
+                    </label>
+                    <select
+                      value={visitPaymentMethod}
+                      onChange={(e) =>
+                        setVisitPaymentMethod(
+                          e.target.value as Exclude<PaymentMethod, 'credit'>
+                        )
+                      }
+                      className="w-full px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg"
+                    >
+                      {(['cash', 'transfer', 'qris', 'card'] as const).map((m) => (
+                        <option key={m} value={m}>
+                          {PAYMENT_METHOD_LABELS[m]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1 sm:col-span-2">
+                    <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                      Catatan Kunjungan (Opsional)
+                    </label>
+                    <input
+                      value={visitNote}
+                      onChange={(e) => setVisitNote(e.target.value)}
+                      placeholder="Misal: Tarik barang kurang laku, setor laku minggu ini..."
+                      className="w-full px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                <div className="lg:col-span-5 rounded-xl border border-zinc-200/90 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-3.5 space-y-1.5 text-xs font-mono tabular-nums">
+                  <div className="flex justify-between text-zinc-600 dark:text-zinc-400">
+                    <span>Total Penjualan Bruto</span>
+                    <span>{formatRupiah(visitPreview.projectedGross)}</span>
+                  </div>
+                  {visitCommissionPct > 0 && (
+                    <div className="flex justify-between text-zinc-500">
+                      <span>Komisi Toko ({visitCommissionPct}%)</span>
+                      <span>- {formatRupiah(visitPreview.projectedCommission)}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between font-semibold text-zinc-900 dark:text-zinc-100 border-t border-zinc-200 dark:border-zinc-800 pt-1.5">
+                    <span>Total Hak Setoran</span>
+                    <span>{formatRupiah(visitPreview.projectedNet)}</span>
+                  </div>
+                  <div className="flex justify-between text-emerald-700 dark:text-emerald-400">
+                    <span>Sudah Disetor + Kali Ini</span>
+                    <span>
+                      {formatRupiah(visitTarget.amountPaid + (visitPaymentReceived || 0))}
+                    </span>
+                  </div>
+                  <div className="flex justify-between font-bold text-amber-700 dark:text-amber-400 border-t border-zinc-200 dark:border-zinc-800 pt-1.5">
+                    <span>Sisa Tagihan</span>
+                    <span>{formatRupiah(visitPreview.projectedRemainingPay)}</span>
+                  </div>
+                  <div className="flex justify-between text-[11px] text-zinc-500 pt-1">
+                    <span>Sisa Barang di Toko Mitra</span>
+                    <span>{formatNumber(visitPreview.projectedRemainingGoods)} item</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Past Visit Logs */}
+              {visitTarget.visitLogs.length > 0 && (
+                <div className="border-t border-zinc-200/90 dark:border-zinc-800 pt-4 space-y-2">
+                  <h4 className="text-xs font-bold text-zinc-700 dark:text-zinc-300">
+                    Riwayat Kunjungan Sales ({visitTarget.visitLogs.length})
+                  </h4>
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                    {visitTarget.visitLogs.map((log) => (
+                      <div
+                        key={log.id}
+                        className="flex flex-wrap items-center justify-between gap-2 text-[11px] rounded-lg border border-zinc-200/80 dark:border-zinc-800 px-3 py-2 bg-zinc-50/50 dark:bg-zinc-900/40"
+                      >
+                        <div>
+                          <span className="font-mono text-zinc-500">
+                            {formatDateShort(log.visitedAt)}
+                          </span>{' '}
+                          · <strong>{log.salesName}</strong>
+                          {log.note ? <span className="text-zinc-500"> — {log.note}</span> : null}
+                        </div>
+                        <div className="font-mono tabular-nums flex items-center gap-2">
+                          {log.totalSoldQty > 0 && (
+                            <span className="text-emerald-700 dark:text-emerald-400">
+                              Laku +{formatNumber(log.totalSoldQty)}
+                            </span>
+                          )}
+                          {log.totalReturnedQty > 0 && (
+                            <span className="text-sky-700 dark:text-sky-400">
+                              Retur +{formatNumber(log.totalReturnedQty)}
+                            </span>
+                          )}
+                          {log.paymentReceived > 0 && (
+                            <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                              Setor {formatRupiah(log.paymentReceived)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setVisitTarget(null)}
+                className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                Tutup
+              </button>
+              <button
+                type="button"
+                disabled={visitSaving}
+                onClick={() => handleSaveVisit(false)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold hover:opacity-90 disabled:opacity-60 cursor-pointer"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {visitSaving ? 'Menyimpan...' : 'Simpan Kunjungan & Update Stok'}
+              </button>
+              <button
+                type="button"
+                disabled={visitSaving}
+                onClick={() => handleSaveVisit(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand-700 hover:bg-brand-800 text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                Simpan &amp; Cetak Rekap PDF
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Void Modal */}
+      {confirmVoidRecord && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-[#121620] border border-zinc-200 dark:border-zinc-800 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-xl">
+            <h3 className="text-base font-bold text-zinc-900 dark:text-zinc-100">
+              Batalkan Nota Konsinyasi?
+            </h3>
+            <p className="text-xs text-zinc-600 dark:text-zinc-400">
+              Nota <strong>{confirmVoidRecord.consignmentNumber}</strong> ({confirmVoidRecord.partnerStoreName}) akan dibatalkan dan sisa{' '}
+              <strong>{formatNumber(confirmVoidRecord.totalRemainingQty)} item</strong> titipan akan dikembalikan otomatis ke stok cabang{' '}
+              <strong>{confirmVoidRecord.branchName}</strong>.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmVoidRecord(null)}
+                className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmVoid}
+                className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
+              >
+                Ya, Batalkan &amp; Kembalikan Stok
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Delete Modal */}
+      {confirmDeleteRecord && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-[#121620] border border-zinc-200 dark:border-zinc-800 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-xl">
+            <h3 className="text-base font-bold text-zinc-900 dark:text-zinc-100">
+              Hapus Nota Konsinyasi?
+            </h3>
+            <p className="text-xs text-zinc-600 dark:text-zinc-400">
+              Nota <strong>{confirmDeleteRecord.consignmentNumber}</strong> ({confirmDeleteRecord.partnerStoreName}) akan dihapus permanen.
+              {confirmDeleteRecord.status !== 'voided' && confirmDeleteRecord.totalRemainingQty > 0
+                ? ` Sisa ${formatNumber(confirmDeleteRecord.totalRemainingQty)} item yang masih beredar otomatis dikembalikan ke stok cabang.`
+                : ''}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteRecord(null)}
+                className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
+              >
+                Hapus Permanen
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <BulkDeleteConfirmModal
+        open={bulkConfirmOpen}
+        count={selectedIds.length}
+        itemLabel="nota konsinyasi"
+        deleting={bulkDeleting}
+        description="Seluruh nota konsinyasi terpilih akan dihapus permanen, dan sisa barang titipan yang belum laku/retur otomatis dikembalikan ke stok cabang."
+        onCancel={() => setBulkConfirmOpen(false)}
+        onConfirm={handleBulkDelete}
+      />
+    </div>
+  );
+};

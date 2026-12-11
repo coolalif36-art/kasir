@@ -15,7 +15,9 @@ export type StockLogType =
   | 'distributor_return'
   | 'import'
   | 'transfer_out'
-  | 'transfer_in';
+  | 'transfer_in'
+  | 'consignment_out'
+  | 'consignment_return';
 export type ProductType = 'book' | 'atk';
 
 export interface BranchRecord {
@@ -732,6 +734,77 @@ export const SIPLAH_STATUS_LABELS: Record<SiplahOrderStatus, string> = {
   voided: 'Dibatalkan',
 };
 
+export type ConsignmentStatus = 'active' | 'partial' | 'settled' | 'voided';
+
+export interface ConsignmentItem {
+  id: string;
+  productId: string;
+  sku: string;
+  name: string;
+  unit: string;
+  baseQtyMultiplier: number;
+  qtyConsigned: number;
+  qtySold: number;
+  qtyReturned: number;
+  qtyRemaining: number;
+  unitPrice: number;
+  costPrice: number;
+  soldAmount: number;
+}
+
+export interface ConsignmentVisitLog {
+  id: string;
+  visitedAt: string;
+  salesName: string;
+  totalSoldQty: number;
+  totalReturnedQty: number;
+  soldAmount: number;
+  paymentReceived: number;
+  paymentMethod: Exclude<PaymentMethod, 'credit'>;
+  note: string;
+  actorName: string;
+}
+
+export interface ConsignmentRecord {
+  id: string;
+  consignmentNumber: string;
+  consignmentDate: string;
+  dueDate?: string;
+  branchId: string;
+  branchName: string;
+  partnerStoreName: string;
+  partnerPhone: string;
+  partnerAddress: string;
+  partnerMemberId?: string;
+  salesName: string;
+  commissionPercent: number;
+  items: ConsignmentItem[];
+  totalConsignedQty: number;
+  totalSoldQty: number;
+  totalReturnedQty: number;
+  totalRemainingQty: number;
+  totalConsignedValue: number;
+  grossSoldAmount: number;
+  commissionAmount: number;
+  netReceivableAmount: number;
+  amountPaid: number;
+  remainingPayment: number;
+  status: ConsignmentStatus;
+  visitLogs: ConsignmentVisitLog[];
+  notes: string;
+  createdById: string;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CONSIGNMENT_STATUS_LABELS: Record<ConsignmentStatus, string> = {
+  active: 'Dititipkan',
+  partial: 'Sebagian Laku/Retur',
+  settled: 'Selesai / Lunas',
+  voided: 'Dibatalkan',
+};
+
 export interface CartItem {
   product: Product;
   qty: number;
@@ -756,6 +829,7 @@ export interface BootstrapPayload {
   distributorReturns: DistributorReturnRecord[];
   bundles: BundlePromoRecord[];
   siplahOrders: SiplahOrderRecord[];
+  consignments: ConsignmentRecord[];
   auditLogs: AuditLogRecord[];
   users: AuthUser[];
 }
@@ -808,6 +882,8 @@ export const STOCK_LOG_LABELS: Record<StockLogType, string> = {
   import: 'Import Excel',
   transfer_out: 'Transfer Keluar',
   transfer_in: 'Transfer Masuk',
+  consignment_out: 'Titip Konsinyasi Keluar',
+  consignment_return: 'Retur Konsinyasi Masuk',
 };
 
 export const BUNDLE_CATEGORY_LABELS: Record<BundleCategory, string> = {
