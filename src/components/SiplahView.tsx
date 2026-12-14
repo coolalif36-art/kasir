@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { readSheet } from 'read-excel-file/browser';
 import {
   CheckCircle2,
   Edit3,
@@ -37,6 +36,12 @@ import {
   ParsedSiplahGoodsItem,
   parseSiplahPdfFile,
 } from '../lib/siplahPdfImporter';
+import {
+  ParsedSiplahExcelResult,
+  normalizeSchoolKey,
+  parseSiplahExcelFile,
+} from '../lib/siplahExcelImporter';
+import { SiplahExcelImportModal } from './SiplahExcelImportModal';
 import {
   BulkDeleteConfirmModal,
   BulkSelectionBar,
@@ -141,59 +146,6 @@ function generateSiplahInvoiceNo(storeName: string, seq: number): string {
   return `${dd}${mm}${yy}${String(seq).padStart(2, '0')}/INV/${initials}/${roman}/${now.getFullYear()}`;
 }
 
-function parseNumericCell(val: unknown): number {
-  if (typeof val === 'number' && Number.isFinite(val)) return Math.round(val);
-  const str = String(val ?? '')
-    .replace(/rp/gi, '')
-    .replace(/\s+/g, '')
-    .trim();
-  if (!str) return 0;
-  // Handle Indonesian "1.250.000,00" or US "1,250,000.00"
-  const cleaned =
-    str.includes('.') && str.includes(',')
-      ? str.lastIndexOf(',') > str.lastIndexOf('.')
-        ? str.replace(/\./g, '').replace(',', '.')
-        : str.replace(/,/g, '')
-      : str.replace(/[.,](?=\d{3}(?:\D|$))/g, '').replace(',', '.');
-  const num = Number(cleaned);
-  return Number.isFinite(num) ? Math.round(num) : 0;
-}
-
-function parseCsvLines(text: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = '';
-  let inQuotes = false;
-  const delim = text.includes(';') && !text.includes(',') ? ';' : ',';
-
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === '"') {
-      if (inQuotes && text[i + 1] === '"') {
-        cell += '"';
-        i += 1;
-      } else {
-        inQuotes = !inQuotes;
-      }
-    } else if (!inQuotes && ch === delim) {
-      row.push(cell.trim());
-      cell = '';
-    } else if (!inQuotes && (ch === '\n' || ch === '\r')) {
-      if (ch === '\r' && text[i + 1] === '\n') i += 1;
-      row.push(cell.trim());
-      if (row.some((c) => c.length > 0)) rows.push(row);
-      row = [];
-      cell = '';
-    } else {
-      cell += ch;
-    }
-  }
-  if (cell.length > 0 || row.length > 0) {
-    row.push(cell.trim());
-    if (row.some((c) => c.length > 0)) rows.push(row);
-  }
-  return rows;
-}
 
 function makeLocalId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -246,7 +198,9 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
   const [productQuery, setProductQuery] = useState('');
   const [productPickerOpen, setProductPickerOpen] = useState(false);
   const [importingFile, setImportingFile] = useState(false);
+  const [excelImportResult, setExcelImportResult] = useState<ParsedSiplahExcelResult | null>(null);
   const importPoFileRef = useRef<HTMLInputElement | null>(null);
+  const goodsSearchInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeProducts = useMemo(
     () =>
@@ -402,7 +356,7 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
     setModalOpen(true);
   };
 
-  const openEditModal = (order: SiplahOrderRecord) => {
+  const openEditModal = (order: SiplahOrderRecord, focusGoodsPicker = false) => {
     setEditingOrder(order);
     setFormBranchId(order.branchId || activeBranch.id);
     setFormInvoiceNumber(order.invoiceNumber);
@@ -440,9 +394,15 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
     setFormAccountingName(order.accountingName);
     setFormNotes(order.notes || '');
     setProductQuery('');
-    setProductPickerOpen(false);
+    setProductPickerOpen(focusGoodsPicker);
     setFormError(null);
     setModalOpen(true);
+    if (focusGoodsPicker) {
+      window.setTimeout(() => {
+        goodsSearchInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        goodsSearchInputRef.current?.focus();
+      }, 120);
+    }
   };
 
   const addPoRow = () => {
@@ -578,6 +538,90 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
       const savedSig = readSavedSignatures();
       const defaultPic = savedSig.defaultPic || operatorName.split(' ')[0]?.toUpperCase() || '';
 
+      const pdfFiles = fileList.filter((f) => f.name.toLowerCase().endsWith('.pdf'));
+      const excelFiles = fileList.filter((f) => !f.name.toLowerCase().endsWith('.pdf'));
+
+      // Smart Excel / CSV Rekap SIPLah workflow: group automatically by Nama Sekolah
+      if (excelFiles.length > 0 && pdfFiles.length === 0) {
+        const parsedResults: ParsedSiplahExcelResult[] = [];
+        for (const file of excelFiles) {
+          const res = await parseSiplahExcelFile(file, siplahOrders, defaultPic);
+          parsedResults.push(res);
+        }
+
+        // Merge multiple uploaded Excel files if more than 1
+        const mergedGroupsMap = new Map(
+          parsedResults[0].groups.map((g) => [g.key, { ...g, pos: [...g.pos] }])
+        );
+        for (let i = 1; i < parsedResults.length; i += 1) {
+          for (const g of parsedResults[i].groups) {
+            const existing = mergedGroupsMap.get(g.key);
+            if (!existing) {
+              mergedGroupsMap.set(g.key, { ...g, pos: [...g.pos] });
+            } else {
+              existing.pos.push(...g.pos);
+              existing.totalInvoiceAmount += g.totalInvoiceAmount;
+              existing.totalReceivedAmount += g.totalReceivedAmount;
+              existing.totalTaxAndAdmin += g.totalTaxAndAdmin;
+              existing.settledCount += g.settledCount;
+              existing.unsettledCount += g.unsettledCount;
+              existing.newCount += g.newCount;
+              existing.updateCount += g.updateCount;
+              existing.duplicateCount += g.duplicateCount;
+              if (g.latestDate > existing.latestDate) existing.latestDate = g.latestDate;
+            }
+          }
+        }
+
+        const mergedResult: ParsedSiplahExcelResult = {
+          fileName:
+            excelFiles.length === 1
+              ? excelFiles[0].name
+              : `${excelFiles.length} file Excel SIPLah`,
+          detectedMarketplace: parsedResults.find((r) => r.detectedMarketplace)
+            ?.detectedMarketplace,
+          totalRows: parsedResults.reduce((sum, r) => sum + r.totalRows, 0),
+          groups: Array.from(mergedGroupsMap.values()),
+          detectedColumns: parsedResults[0].detectedColumns,
+        };
+
+        // If user is already editing a specific school's invoice modal, match that school directly
+        if (modalOpen && formSchoolName.trim()) {
+          const targetKey = normalizeSchoolKey(formSchoolName);
+          const matchingGroup =
+            mergedResult.groups.find((g) => g.key === targetKey) ||
+            (mergedResult.groups.length === 1 ? mergedResult.groups[0] : undefined);
+
+          if (matchingGroup) {
+            const posToAppend: DraftPoRow[] = matchingGroup.pos.map((po) => ({
+              id: makeLocalId('po'),
+              keterangan: po.poNumber,
+              serviceFeePercent: 5,
+              invoiceAmount: po.invoiceAmount,
+              receivedAmount: po.receivedAmount,
+              picName: po.picName || defaultPic,
+            }));
+            setFormPoEntries((prev) => {
+              const nonEmpty = prev.filter(
+                (p) => p.keterangan.trim() || p.invoiceAmount > 0 || p.receivedAmount > 0
+              );
+              return [...nonEmpty, ...posToAppend];
+            });
+            setNotice({
+              type: 'ok',
+              text: `Berhasil mengimpor ${posToAppend.length} baris PO untuk ${matchingGroup.schoolName} dari ${mergedResult.fileName}.`,
+            });
+            return;
+          }
+        }
+
+        // Open the smart grouped Excel Review & Auto-Invoice modal
+        if (modalOpen) setModalOpen(false);
+        setExcelImportResult(mergedResult);
+        return;
+      }
+
+      // PDF (or mixed PDF + Excel) workflow
       let detectedSchool = '';
       let detectedMarketplace: SiplahMarketplace | undefined;
       let detectedDate: string | undefined;
@@ -585,88 +629,56 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
       const importedPdfGoods: ParsedSiplahGoodsItem[] = [];
       const errors: string[] = [];
 
-      for (const file of fileList) {
-        const lowerName = file.name.toLowerCase();
+      for (const file of pdfFiles) {
+        try {
+          const parsed = await parseSiplahPdfFile(file, activeProducts, defaultPic);
+          if (!detectedSchool && parsed.schoolName) detectedSchool = parsed.schoolName;
+          if (!detectedMarketplace && parsed.marketplace) detectedMarketplace = parsed.marketplace;
+          if (!detectedDate && parsed.invoiceDate) detectedDate = parsed.invoiceDate;
+          for (const po of parsed.poEntries) {
+            importedPos.push({
+              id: makeLocalId('po'),
+              keterangan: po.keterangan,
+              serviceFeePercent: po.serviceFeePercent,
+              invoiceAmount: po.invoiceAmount,
+              receivedAmount: po.receivedAmount,
+              picName: po.picName || defaultPic,
+            });
+          }
+          if (parsed.goodsItems.length > 0) {
+            importedPdfGoods.push(...parsed.goodsItems);
+          }
+        } catch (pdfErr) {
+          errors.push(
+            pdfErr instanceof Error ? pdfErr.message : `Gagal membaca PDF ${file.name}.`
+          );
+        }
+      }
 
-        if (lowerName.endsWith('.pdf')) {
-          try {
-            const parsed = await parseSiplahPdfFile(file, activeProducts, defaultPic);
-            if (!detectedSchool && parsed.schoolName) detectedSchool = parsed.schoolName;
-            if (!detectedMarketplace && parsed.marketplace) detectedMarketplace = parsed.marketplace;
-            if (!detectedDate && parsed.invoiceDate) detectedDate = parsed.invoiceDate;
-            for (const po of parsed.poEntries) {
+      for (const file of excelFiles) {
+        try {
+          const parsedExcel = await parseSiplahExcelFile(file, siplahOrders, defaultPic);
+          if (!detectedMarketplace && parsedExcel.detectedMarketplace) {
+            detectedMarketplace = parsedExcel.detectedMarketplace;
+          }
+          for (const group of parsedExcel.groups) {
+            if (!detectedSchool) detectedSchool = group.schoolName;
+            if (!detectedDate) detectedDate = group.latestDate;
+            for (const po of group.pos) {
               importedPos.push({
                 id: makeLocalId('po'),
-                keterangan: po.keterangan,
-                serviceFeePercent: po.serviceFeePercent,
+                keterangan: po.poNumber,
+                serviceFeePercent: 5,
                 invoiceAmount: po.invoiceAmount,
                 receivedAmount: po.receivedAmount,
                 picName: po.picName || defaultPic,
               });
             }
-            if (parsed.goodsItems.length > 0) {
-              importedPdfGoods.push(...parsed.goodsItems);
-            }
-          } catch (pdfErr) {
-            errors.push(
-              pdfErr instanceof Error ? pdfErr.message : `Gagal membaca PDF ${file.name}.`
-            );
           }
-          continue;
-        }
-
-        // Excel / CSV parsing
-        let matrix: unknown[][] = [];
-        if (lowerName.endsWith('.csv')) {
-          const text = await file.text();
-          matrix = parseCsvLines(text);
-        } else {
-          matrix = await readSheet(file);
-        }
-
-        if (matrix.length < 2) {
-          errors.push(`File ${file.name} kosong atau tidak memiliki baris data PO.`);
-          continue;
-        }
-
-        const headers = matrix[0].map((h) => String(h ?? '').toLowerCase().trim());
-        const findCol = (keywords: string[]) =>
-          headers.findIndex((h) => keywords.some((kw) => h.includes(kw)));
-
-        const poCol = findCol(['po', 'order', 'pesanan', 'kode', 'invoice', 'keterangan', 'nomor']);
-        const schoolCol = findCol(['sekolah', 'satdik', 'instansi', 'pembeli', 'kepada', 'npsn']);
-        const totalCol = findCol(['total', 'nominal', 'nilai', 'tagihan', 'bruto', 'invoice']);
-        const netCol = findCol(['terima', 'cair', 'netto', 'net', 'diterima', 'bayar']);
-        const picCol = findCol(['pic', 'sales', 'marketing', 'petugas']);
-
-        for (let r = 1; r < matrix.length; r += 1) {
-          const row = matrix[r];
-          if (!row || row.every((c) => !String(c ?? '').trim())) continue;
-
-          const ket =
-            poCol >= 0 ? String(row[poCol] ?? '').trim() : String(row[0] ?? '').trim();
-          const invAmt =
-            totalCol >= 0 ? parseNumericCell(row[totalCol]) : parseNumericCell(row[1]);
-          const recAmt = netCol >= 0 ? parseNumericCell(row[netCol]) : invAmt;
-          const pic =
-            picCol >= 0 && String(row[picCol] ?? '').trim()
-              ? String(row[picCol]).trim().toUpperCase()
-              : defaultPic;
-
-          if (!detectedSchool && schoolCol >= 0 && String(row[schoolCol] ?? '').trim()) {
-            detectedSchool = String(row[schoolCol]).trim();
-          }
-
-          if (ket || invAmt > 0 || recAmt > 0) {
-            importedPos.push({
-              id: makeLocalId('po'),
-              keterangan: ket || `PO-${r}`,
-              serviceFeePercent: 5,
-              invoiceAmount: invAmt || recAmt,
-              receivedAmount: recAmt || invAmt,
-              picName: pic,
-            });
-          }
+        } catch (xlErr) {
+          errors.push(
+            xlErr instanceof Error ? xlErr.message : `Gagal membaca Excel ${file.name}.`
+          );
         }
       }
 
@@ -1172,6 +1184,17 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
+                          {canManage && ord.goodsItems.length === 0 && ord.status !== 'voided' && (
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(ord, true)}
+                              title="Pilih barang dari Master Data untuk invoice ini"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 rounded-md cursor-pointer"
+                            >
+                              <Package className="w-3.5 h-3.5" />
+                              + Isi Barang
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => exportSiplahInvoicePdf(store, ord)}
@@ -1588,6 +1611,7 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                 <div className="relative">
                   <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
+                    ref={goodsSearchInputRef}
                     type="text"
                     value={productQuery}
                     onFocus={() => setProductPickerOpen(true)}
@@ -2081,6 +2105,39 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Smart Excel Rekap SIPLah Auto-Invoice Modal */}
+      {excelImportResult && (
+        <SiplahExcelImportModal
+          parsedResult={excelImportResult}
+          store={store}
+          activeBranch={activeBranch}
+          branches={branches}
+          isBranchLocked={isBranchLocked}
+          products={products}
+          members={members}
+          existingOrders={siplahOrders}
+          defaultPic={
+            readSavedSignatures().defaultPic || operatorName.split(' ')[0]?.toUpperCase() || ''
+          }
+          defaultMarketing={readSavedSignatures().marketing}
+          defaultAccounting={readSavedSignatures().accounting}
+          marketplaces={MARKETPLACES}
+          generateInvoiceNo={(seqOffset) =>
+            generateSiplahInvoiceNo(store.name, siplahOrders.length + seqOffset)
+          }
+          onClose={() => setExcelImportResult(null)}
+          onOpenFullFormForGroup={(prefill) => {
+            setExcelImportResult(null);
+            openCreateModal(prefill);
+          }}
+          onCompleted={async (summaryText) => {
+            await onRefreshState();
+            setExcelImportResult(null);
+            setNotice({ type: 'ok', text: summaryText });
+          }}
+        />
       )}
 
       <BulkDeleteConfirmModal
