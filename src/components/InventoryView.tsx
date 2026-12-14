@@ -8,6 +8,7 @@ import {
   Edit3,
   FileSpreadsheet,
   FileText,
+  History,
   Package,
   Plus,
   Search,
@@ -53,6 +54,7 @@ import {
   DEFAULT_PAGE_SIZE,
   TablePagination,
 } from './TablePagination';
+import { ProductMutationModal } from './ProductMutationModal';
 
 interface InventoryViewProps {
   store: StoreConfig;
@@ -120,11 +122,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out'>('all');
 
   const [productModalOpen, setProductModalOpen] = useState(false);
+  const [mutationProduct, setMutationProduct] = useState<Product | null>(null);
   const [formType, setFormType] = useState<ProductType>('atk');
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [form, setForm] = useState<ProductPayload>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const logCountByProductId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const log of stockLogs) {
+      map.set(log.productId, (map.get(log.productId) || 0) + 1);
+    }
+    return map;
+  }, [stockLogs]);
 
   const activeCategoryNames = useMemo(() => {
     const names = categories.filter((c) => c.active).map((c) => c.name);
@@ -887,7 +898,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       <th className="py-3 px-3 text-right">Member</th>
                       <th className="py-3 px-3 text-right">Instansi</th>
                       <th className="py-3 px-3 text-right">Grosir</th>
-                      {(canManage || canAdjustStock) && <th className="py-3 px-4 text-right">Aksi</th>}
+                      <th className="py-3 px-4 text-right">Aksi</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-sm">
@@ -972,27 +983,34 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           </div>
                         </td>
                         <td className="py-3 px-3 text-right whitespace-nowrap">
-                          <div
-                            className={`font-mono font-semibold tabular-nums ${
-                              isOut
-                                ? 'text-rose-600 dark:text-rose-400'
-                                : isLow
-                                  ? 'text-amber-600 dark:text-amber-400'
-                                  : 'text-zinc-900 dark:text-zinc-100'
-                            }`}
+                          <button
+                            type="button"
+                            onClick={() => setMutationProduct(p)}
+                            title="Klik untuk cek kartu mutasi detail barang ini"
+                            className="text-right group cursor-pointer"
                           >
-                            {formatNumber(branchStock)} {p.unit}
-                          </div>
-                          <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                            {branches.length > 1
-                              ? `Total semua: ${formatNumber(p.stock)}`
-                              : isOut
-                                ? 'Habis'
-                                : isLow
-                                  ? `Min ${p.minStock}`
-                                  : 'Aman'}
-                            {hasPack ? ` · 1 ${p.packUnit}=${p.packConversion}` : ''}
-                          </div>
+                            <div
+                              className={`font-mono font-semibold tabular-nums group-hover:underline ${
+                                isOut
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : isLow
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : 'text-zinc-900 dark:text-zinc-100'
+                              }`}
+                            >
+                              {formatNumber(branchStock)} {p.unit}
+                            </div>
+                            <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                              {branches.length > 1
+                                ? `Total semua: ${formatNumber(p.stock)}`
+                                : isOut
+                                  ? 'Habis'
+                                  : isLow
+                                    ? `Min ${p.minStock}`
+                                    : 'Aman'}
+                              {hasPack ? ` · 1 ${p.packUnit}=${p.packConversion}` : ''}
+                            </div>
+                          </button>
                         </td>
                         {canSeeCost && (
                           <td className="py-3 px-3 text-right font-mono tabular-nums text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
@@ -1016,59 +1034,71 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                             &ge; {p.wholesaleMinQty} {p.unit}
                           </div>
                         </td>
-                        {(canManage || canAdjustStock) && (
-                          <td className="py-3 px-4 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1">
-                              {canAdjustStock && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setAdjustProduct(p);
-                                      setAdjustMode('restock');
-                                      setAdjustQty('10');
-                                      setAdjustReason('');
-                                      setAdjustError(null);
-                                    }}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 border border-zinc-200/90 dark:border-zinc-800 rounded-md hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                                  >
-                                    <ArrowUpDown className="w-3.5 h-3.5" />
-                                    Stok
-                                  </button>
-                                  {activeBranches.length > 1 && (
-                                    <button
-                                      type="button"
-                                      onClick={() => openTransferModal(p)}
-                                      title="Transfer stok ke cabang lain"
-                                      className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-brand-700 dark:text-brand-500 border border-brand-200 dark:border-brand-800 bg-brand-50/70 dark:bg-brand-900/20 rounded-md hover:bg-brand-100 dark:hover:bg-brand-900/40 cursor-pointer"
-                                    >
-                                      <ArrowRightLeft className="w-3.5 h-3.5" />
-                                      Transfer
-                                    </button>
-                                  )}
-                                </>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setMutationProduct(p)}
+                              title="Cek kartu mutasi detail barang ini"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-brand-800 dark:text-brand-200 border border-brand-200 dark:border-brand-800 bg-brand-50/70 dark:bg-brand-950/30 hover:bg-brand-100 dark:hover:bg-brand-900/40 rounded-md cursor-pointer"
+                            >
+                              <History className="w-3.5 h-3.5" />
+                              Mutasi
+                              {(logCountByProductId.get(p.id) || 0) > 0 && (
+                                <span className="font-mono text-[10px] opacity-80">
+                                  ({logCountByProductId.get(p.id)})
+                                </span>
                               )}
-                              {canManage && (
-                                <>
+                            </button>
+                            {canAdjustStock && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAdjustProduct(p);
+                                    setAdjustMode('restock');
+                                    setAdjustQty('10');
+                                    setAdjustReason('');
+                                    setAdjustError(null);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 border border-zinc-200/90 dark:border-zinc-800 rounded-md hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                >
+                                  <ArrowUpDown className="w-3.5 h-3.5" />
+                                  Stok
+                                </button>
+                                {activeBranches.length > 1 && (
                                   <button
                                     type="button"
-                                    onClick={() => openEditModal(p)}
-                                    className="p-1.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-md cursor-pointer"
+                                    onClick={() => openTransferModal(p)}
+                                    title="Transfer stok ke cabang lain"
+                                    className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-brand-700 dark:text-brand-500 border border-brand-200 dark:border-brand-800 bg-brand-50/70 dark:bg-brand-900/20 rounded-md hover:bg-brand-100 dark:hover:bg-brand-900/40 cursor-pointer"
                                   >
-                                    <Edit3 className="w-4 h-4" />
+                                    <ArrowRightLeft className="w-3.5 h-3.5" />
+                                    Transfer
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmDeleteId(p.id)}
-                                    className="p-1.5 text-zinc-400 dark:text-zinc-500 hover:text-red-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md cursor-pointer"
-                                  >
-                                    <Trash2 className="w-4 h-4" />
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                          </td>
-                        )}
+                                )}
+                              </>
+                            )}
+                            {canManage && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(p)}
+                                  className="p-1.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-md cursor-pointer"
+                                >
+                                  <Edit3 className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(p.id)}
+                                  className="p-1.5 text-zinc-400 dark:text-zinc-500 hover:text-red-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </td>
                       </tr>
                     );
                   })}
@@ -1108,7 +1138,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         <td className="py-3 px-4 text-xs font-mono tabular-nums text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
                           {formatDateTime(log.createdAt)}
                         </td>
-                        <td className="py-3 px-3 font-medium text-zinc-900 dark:text-zinc-100">{log.productName}</td>
+                        <td className="py-3 px-3 font-medium text-zinc-900 dark:text-zinc-100">
+                          {(() => {
+                            const matchedProd = products.find((item) => item.id === log.productId);
+                            if (!matchedProd) return log.productName;
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => setMutationProduct(matchedProd)}
+                                className="text-left hover:text-brand-700 dark:hover:text-brand-400 hover:underline cursor-pointer"
+                              >
+                                {log.productName}
+                              </button>
+                            );
+                          })()}
+                        </td>
                         <td className="py-3 px-3 text-xs text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
                           {STOCK_LOG_LABELS[log.type]}
                         </td>
@@ -2073,6 +2117,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </div>
         </div>
       )}
+      {mutationProduct && (
+        <ProductMutationModal
+          product={mutationProduct}
+          stockLogs={stockLogs}
+          branches={branches}
+          activeBranch={activeBranch}
+          isBranchLocked={isBranchLocked}
+          store={store}
+          operatorName={operatorName}
+          onClose={() => setMutationProduct(null)}
+        />
+      )}
+
       <BulkDeleteConfirmModal
         open={bulkDeleteOpen}
         count={selectedIds.size}

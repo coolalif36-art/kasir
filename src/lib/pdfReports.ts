@@ -575,6 +575,79 @@ export function exportStockLogsPdf(params: {
   );
 }
 
+export function exportProductStockCardPdf(params: {
+  store: StoreConfig;
+  operatorName: string;
+  product: Product;
+  branchLabel: string;
+  currentStock: number;
+  logs: StockLogRecord[];
+}) {
+  const { store, operatorName, product, branchLabel, currentStock, logs } = params;
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+
+  const totalIn = logs
+    .filter((l) => l.quantityChange > 0)
+    .reduce((sum, l) => sum + l.quantityChange, 0);
+  const totalOut = logs
+    .filter((l) => l.quantityChange < 0)
+    .reduce((sum, l) => sum + Math.abs(l.quantityChange), 0);
+
+  const startY = addPdfHeader(
+    doc,
+    store,
+    `KARTU MUTASI BARANG — ${product.name}`,
+    `SKU: ${product.sku}${product.barcode ? ` · Barcode/ISBN: ${product.barcode}` : ''} · Cabang: ${branchLabel} · Stok Saat Ini: ${formatNumber(currentStock)} ${product.unit} · Masuk: +${formatNumber(totalIn)} · Keluar: -${formatNumber(totalOut)}`,
+    operatorName
+  );
+
+  autoTable(doc, {
+    startY,
+    head: [
+      [
+        'Waktu',
+        'Cabang',
+        'Jenis Mutasi',
+        'No. Ref',
+        'Stok Awal',
+        'Masuk',
+        'Keluar',
+        'Stok Akhir',
+        'Keterangan & Pelaksana',
+      ],
+    ],
+    body: logs.map((l) => [
+      formatDateTime(l.createdAt),
+      l.branchName || branchLabel,
+      STOCK_LOG_LABELS[l.type] || l.type,
+      l.referenceId || '-',
+      formatNumber(l.stockBefore),
+      l.quantityChange > 0 ? `+${formatNumber(l.quantityChange)}` : '-',
+      l.quantityChange < 0 ? `-${formatNumber(Math.abs(l.quantityChange))}` : '-',
+      formatNumber(l.stockAfter),
+      `${l.reason || '-'} (${l.actorName})`,
+    ]),
+    theme: 'striped',
+    headStyles: { fillColor: [15, 23, 42], fontSize: 8 },
+    styles: { fontSize: 7.5, cellPadding: 2 },
+    columnStyles: {
+      4: { halign: 'right' },
+      5: { halign: 'right', fontStyle: 'bold', textColor: [4, 120, 87] },
+      6: { halign: 'right', fontStyle: 'bold', textColor: [190, 18, 60] },
+      7: { halign: 'right', fontStyle: 'bold' },
+    },
+    margin: { left: 14, right: 14 },
+  });
+
+  addPageFooters(doc);
+  const safeSku = (product.sku || product.id).replace(/[^a-zA-Z0-9_-]/g, '_');
+  openPdfPreview(
+    doc,
+    `kartu-mutasi-${safeSku}-${new Date().toISOString().slice(0, 10)}.pdf`,
+    `Kartu Mutasi — ${product.name}`
+  );
+}
+
 export function exportMembersReportPdf(params: {
   store: StoreConfig;
   operatorName: string;
