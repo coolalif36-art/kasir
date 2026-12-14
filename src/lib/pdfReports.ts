@@ -24,6 +24,7 @@ import {
 import { formatDateTime, formatNumber, formatRupiah } from './pricing';
 import { openPdfPreview } from './pdfPreviewBus';
 import { printReceiptWeb } from './webPrint';
+import { terbilangRupiah } from './siplahPdf';
 
 function addPdfHeader(
   doc: jsPDF,
@@ -1018,6 +1019,331 @@ export function exportReceiptPdf(store: StoreConfig, transaction: TransactionRec
     {
       customPrintHandler: () => printReceiptWeb(store, transaction),
     }
+  );
+}
+
+export function exportLargeInvoicePdf(
+  store: StoreConfig,
+  transaction: TransactionRecord,
+  paperFormat: 'a4' | 'a5' = 'a4'
+) {
+  const isA5 = paperFormat === 'a5';
+  const doc = new jsPDF({
+    orientation: isA5 ? 'landscape' : 'portrait',
+    unit: 'mm',
+    format: isA5 ? 'a5' : 'a4',
+  });
+
+  const cfg = store.receipt;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const marginX = isA5 ? 11 : 14;
+  let y = isA5 ? 12 : 15;
+
+  // Left: Store Identity (Kop Toko)
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(isA5 ? 13 : 15);
+  doc.setTextColor(15, 23, 42);
+  doc.text(store.name || 'TOKO', marginX, y);
+
+  let leftY = y + (isA5 ? 4.5 : 5.2);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(isA5 ? 8 : 9);
+  doc.setTextColor(71, 85, 105);
+
+  if (transaction.branchName) {
+    doc.setFont('helvetica', 'bold');
+    doc.text(transaction.branchName, marginX, leftY);
+    doc.setFont('helvetica', 'normal');
+    leftY += isA5 ? 3.8 : 4.4;
+  }
+  if (cfg.headerSubtitle) {
+    doc.text(cfg.headerSubtitle, marginX, leftY);
+    leftY += isA5 ? 3.8 : 4.4;
+  }
+  const addr = transaction.branchAddress || store.address;
+  if (addr) {
+    const addrLines = doc.splitTextToSize(addr, pageWidth * 0.5);
+    doc.text(addrLines, marginX, leftY);
+    leftY += addrLines.length * (isA5 ? 3.6 : 4.2);
+  }
+  const phone = transaction.branchPhone || store.phone;
+  if (phone) {
+    doc.text(`Telp: ${phone}`, marginX, leftY);
+    leftY += isA5 ? 3.8 : 4.4;
+  }
+
+  // Right: Document Title & Metadata
+  const docTitle =
+    transaction.status === 'voided'
+      ? 'NOTA PENJUALAN (DIBATALKAN / VOID)'
+      : transaction.paymentMethod === 'credit'
+        ? 'FAKTUR PENJUALAN (TEMPO)'
+        : 'NOTA PENJUALAN';
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(isA5 ? 11.5 : 13);
+  if (transaction.status === 'voided') {
+    doc.setTextColor(185, 28, 28);
+  } else {
+    doc.setTextColor(15, 118, 110);
+  }
+  doc.text(docTitle, pageWidth - marginX, y, { align: 'right' });
+
+  let rightY = y + (isA5 ? 4.8 : 5.5);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(isA5 ? 8 : 9);
+  doc.setTextColor(30, 41, 59);
+  doc.text(`No. Nota : ${transaction.invoiceNumber}`, pageWidth - marginX, rightY, {
+    align: 'right',
+  });
+  rightY += isA5 ? 4 : 4.6;
+  doc.text(`Tanggal  : ${formatDateTime(transaction.createdAt)}`, pageWidth - marginX, rightY, {
+    align: 'right',
+  });
+  if (cfg.showCashier) {
+    rightY += isA5 ? 4 : 4.6;
+    doc.text(`Kasir    : ${transaction.cashierName}`, pageWidth - marginX, rightY, {
+      align: 'right',
+    });
+  }
+  rightY += isA5 ? 4 : 4.6;
+  doc.text(
+    `Bayar    : ${PAYMENT_METHOD_LABELS[transaction.paymentMethod]}`,
+    pageWidth - marginX,
+    rightY,
+    { align: 'right' }
+  );
+
+  y = Math.max(leftY, rightY + 3) + 2;
+  doc.setDrawColor(203, 213, 225);
+  doc.setLineWidth(0.45);
+  doc.line(marginX, y, pageWidth - marginX, y);
+  y += isA5 ? 4.5 : 5.5;
+
+  // Customer / Recipient Bar
+  doc.setFontSize(isA5 ? 8.2 : 9);
+  doc.setTextColor(15, 23, 42);
+  doc.setFont('helvetica', 'bold');
+  doc.text('Kepada Yth:', marginX, y);
+  doc.setFont('helvetica', 'normal');
+  const customerLabel = `${transaction.memberName || 'Pelanggan Umum'} (${MEMBER_TIER_LABELS[transaction.memberTier]})`;
+  doc.text(customerLabel, marginX + (isA5 ? 21 : 23), y);
+
+  if (transaction.paymentMethod === 'credit' && transaction.dueDate) {
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(180, 83, 9);
+    doc.text(`Jatuh Tempo: ${transaction.dueDate}`, pageWidth - marginX, y, { align: 'right' });
+    doc.setTextColor(15, 23, 42);
+  }
+
+  y += isA5 ? 3.5 : 4.5;
+
+  // Items Table
+  const headCols = cfg.showSku
+    ? [['No', 'SKU / Kode', 'Nama Barang', 'Qty', 'Satuan', 'Harga (Rp)', 'Jumlah (Rp)']]
+    : [['No', 'Nama Barang', 'Qty', 'Satuan', 'Harga (Rp)', 'Jumlah (Rp)']];
+
+  const bodyRows = transaction.items.map((item, idx) => {
+    const tierSuffix =
+      cfg.showPriceTier && item.appliedTier !== 'retail'
+        ? ` [${APPLIED_TIER_LABELS[item.appliedTier]}]`
+        : '';
+    if (cfg.showSku) {
+      return [
+        String(idx + 1),
+        item.sku || '-',
+        `${item.productName}${tierSuffix}`,
+        formatNumber(item.qty),
+        (item.unit || 'PCS').toUpperCase(),
+        formatNumber(item.unitPrice),
+        formatNumber(item.lineTotal),
+      ];
+    }
+    return [
+      String(idx + 1),
+      `${item.productName}${tierSuffix}`,
+      formatNumber(item.qty),
+      (item.unit || 'PCS').toUpperCase(),
+      formatNumber(item.unitPrice),
+      formatNumber(item.lineTotal),
+    ];
+  });
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: marginX, right: marginX },
+    head: headCols,
+    body: bodyRows,
+    theme: 'grid',
+    styles: {
+      fontSize: isA5 ? 7.8 : 8.8,
+      cellPadding: isA5 ? 1.8 : 2.4,
+      textColor: [15, 23, 42],
+      lineColor: [203, 213, 225],
+      lineWidth: 0.2,
+    },
+    headStyles: {
+      fillColor: [15, 118, 110],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+    },
+    columnStyles: cfg.showSku
+      ? {
+          0: { halign: 'center', cellWidth: isA5 ? 9 : 10 },
+          1: { cellWidth: isA5 ? 24 : 26, font: 'courier' },
+          3: { halign: 'center', cellWidth: isA5 ? 14 : 15 },
+          4: { halign: 'center', cellWidth: isA5 ? 16 : 18 },
+          5: { halign: 'right', cellWidth: isA5 ? 25 : 28 },
+          6: { halign: 'right', cellWidth: isA5 ? 28 : 30, fontStyle: 'bold' },
+        }
+      : {
+          0: { halign: 'center', cellWidth: isA5 ? 9 : 10 },
+          2: { halign: 'center', cellWidth: isA5 ? 15 : 16 },
+          3: { halign: 'center', cellWidth: isA5 ? 18 : 20 },
+          4: { halign: 'right', cellWidth: isA5 ? 27 : 30 },
+          5: { halign: 'right', cellWidth: isA5 ? 30 : 32, fontStyle: 'bold' },
+        },
+  });
+
+  const tableEndY =
+    (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY || y + 35;
+  let bottomY = tableEndY + (isA5 ? 4 : 6);
+
+  // Check if we need a page break before summary + signatures
+  if (bottomY > pageHeight - (isA5 ? 42 : 55)) {
+    doc.addPage();
+    bottomY = isA5 ? 14 : 18;
+  }
+
+  // Left: Terbilang + Notes
+  const leftBoxWidth = pageWidth - marginX * 2 - (isA5 ? 76 : 84);
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(226, 232, 240);
+  const terbilangText = `Terbilang: ${terbilangRupiah(transaction.grandTotal)}`;
+  const terbilangLines = doc.splitTextToSize(terbilangText, leftBoxWidth - 6);
+  const boxHeight = Math.max(isA5 ? 10 : 12, terbilangLines.length * (isA5 ? 3.8 : 4.5) + 4);
+  doc.roundedRect(marginX, bottomY, leftBoxWidth, boxHeight, 1.5, 1.5, 'FD');
+
+  doc.setFont('helvetica', 'italic');
+  doc.setFontSize(isA5 ? 7.8 : 8.6);
+  doc.setTextColor(30, 41, 59);
+  doc.text(terbilangLines, marginX + 3, bottomY + (isA5 ? 4.2 : 5));
+
+  let noteCursorY = bottomY + boxHeight + (isA5 ? 3.5 : 4.5);
+  if (transaction.notes) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(isA5 ? 7.6 : 8.3);
+    doc.setTextColor(71, 85, 105);
+    const noteLines = doc.splitTextToSize(`Catatan: ${transaction.notes}`, leftBoxWidth);
+    doc.text(noteLines, marginX, noteCursorY);
+    noteCursorY += noteLines.length * (isA5 ? 3.5 : 4.1) + 2;
+  }
+
+  // Right: Financial Summary Table
+  const summaryRows: Array<[string, string]> = [
+    [`Subtotal (${transaction.itemCount} item)`, formatRupiah(transaction.subtotal)],
+  ];
+  if (transaction.bundleDiscount && transaction.bundleDiscount > 0) {
+    summaryRows.push(['Potongan Bundling', `-${formatRupiah(transaction.bundleDiscount)}`]);
+  }
+  if (cfg.showSavings && transaction.discountAmount > 0) {
+    summaryRows.push(['Diskon / Hemat', `-${formatRupiah(transaction.discountAmount)}`]);
+  }
+  if (cfg.showTax) {
+    summaryRows.push([
+      transaction.taxAmount > 0 ? `PPN (${transaction.taxRate}%)` : 'Pajak (Non PPN)',
+      transaction.taxAmount > 0 ? formatRupiah(transaction.taxAmount) : 'Rp 0',
+    ]);
+  }
+  summaryRows.push(['TOTAL BAYAR', formatRupiah(transaction.grandTotal)]);
+  summaryRows.push([
+    transaction.paymentMethod === 'credit' ? 'Uang Muka / DP' : 'Dibayar',
+    formatRupiah(transaction.amountPaid),
+  ]);
+  if (transaction.paymentMethod === 'credit') {
+    const remaining =
+      typeof transaction.remainingBalance === 'number'
+        ? Math.max(0, transaction.remainingBalance)
+        : Math.max(0, transaction.grandTotal - transaction.amountPaid);
+    summaryRows.push(['Sisa Piutang', formatRupiah(remaining)]);
+  } else {
+    summaryRows.push(['Kembalian', formatRupiah(transaction.changeAmount)]);
+  }
+
+  const totalIdx = summaryRows.findIndex((r) => r[0] === 'TOTAL BAYAR');
+
+  autoTable(doc, {
+    startY: bottomY,
+    margin: { left: marginX + leftBoxWidth + 4, right: marginX },
+    body: summaryRows,
+    theme: 'plain',
+    styles: {
+      fontSize: isA5 ? 8 : 9,
+      cellPadding: isA5 ? 1.2 : 1.6,
+      textColor: [30, 41, 59],
+    },
+    columnStyles: {
+      0: { halign: 'left' },
+      1: { halign: 'right', fontStyle: 'bold' },
+    },
+    didParseCell: (data) => {
+      if (data.row.index === totalIdx) {
+        data.cell.styles.fillColor = [240, 253, 250];
+        data.cell.styles.textColor = [15, 118, 110];
+        data.cell.styles.fontStyle = 'bold';
+        data.cell.styles.fontSize = isA5 ? 9 : 10.2;
+      }
+    },
+  });
+
+  const sumEndY =
+    (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY || bottomY + 25;
+  let sigTopY = Math.max(noteCursorY, sumEndY) + (isA5 ? 5 : 9);
+
+  if (sigTopY > pageHeight - (isA5 ? 24 : 30)) {
+    doc.addPage();
+    sigTopY = isA5 ? 16 : 22;
+  }
+
+  // Signatures
+  const leftSigX = marginX + 28;
+  const rightSigX = pageWidth - marginX - 30;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(isA5 ? 8 : 9);
+  doc.setTextColor(51, 65, 85);
+  doc.text('Penerima / Pembeli,', leftSigX, sigTopY, { align: 'center' });
+  doc.text('Hormat Kami,', rightSigX, sigTopY, { align: 'center' });
+
+  const sigLineY = sigTopY + (isA5 ? 14 : 18);
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(15, 23, 42);
+  doc.text(
+    transaction.memberName && transaction.memberName !== 'Pembeli Umum'
+      ? transaction.memberName
+      : '( ............................ )',
+    leftSigX,
+    sigLineY,
+    { align: 'center' }
+  );
+  doc.text(transaction.cashierName || store.name, rightSigX, sigLineY, { align: 'center' });
+
+  // Footer message
+  const footerParts = [cfg.promoMessage, cfg.footerMessage].filter(Boolean);
+  if (footerParts.length > 0) {
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(isA5 ? 7 : 7.8);
+    doc.setTextColor(100, 116, 139);
+    doc.text(footerParts.join('  •  '), pageWidth / 2, pageHeight - (isA5 ? 6 : 8), {
+      align: 'center',
+    });
+  }
+
+  const labelPaper = isA5 ? 'A5' : 'A4';
+  openPdfPreview(
+    doc,
+    `nota-besar-${labelPaper.toLowerCase()}-${transaction.invoiceNumber}.pdf`,
+    `Nota Besar (${labelPaper}) — ${transaction.invoiceNumber}`
   );
 }
 

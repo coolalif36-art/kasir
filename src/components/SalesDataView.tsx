@@ -34,7 +34,7 @@ import {
 } from '../types/pos';
 import { updateTransactionApi, voidTransactionApi } from '../lib/apiClient';
 import { formatDateTime, formatNumber, formatRupiah, resolveItemPrice } from '../lib/pricing';
-import { exportReceiptPdf, exportSalesReportPdf } from '../lib/pdfReports';
+import { exportLargeInvoicePdf, exportReceiptPdf, exportSalesReportPdf } from '../lib/pdfReports';
 import { ReceiptModal } from './ReceiptModal';
 
 interface SalesDataViewProps {
@@ -1043,12 +1043,21 @@ export const SalesDataView: React.FC<SalesDataViewProps> = ({
                           </button>
                           <button
                             type="button"
-                            title="Pratinjau Nota PDF"
+                            title="Pratinjau Struk Thermal PDF"
                             onClick={() => exportReceiptPdf(store, tx)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
                           >
                             <FileText className="h-3.5 w-3.5" />
-                            PDF
+                            Struk
+                          </button>
+                          <button
+                            type="button"
+                            title="Cetak Nota Besar (A4)"
+                            onClick={() => exportLargeInvoicePdf(store, tx, 'a4')}
+                            className="inline-flex items-center gap-1 rounded-lg border border-brand-200 bg-brand-50/70 px-2.5 py-1.5 text-[11px] font-semibold text-brand-800 hover:bg-brand-100 dark:border-brand-900 dark:bg-brand-950/40 dark:text-brand-300 dark:hover:bg-brand-900/50 cursor-pointer"
+                          >
+                            <FileText className="h-3.5 w-3.5" />
+                            Nota Besar
                           </button>
                           {canEdit && !isVoid && (
                             <button
