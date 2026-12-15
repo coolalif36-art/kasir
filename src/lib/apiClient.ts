@@ -59,6 +59,7 @@ import {
   resolveProductType,
 } from '../types/pos';
 import { ExcelProductRow } from './excelImport';
+import { saveSafetySnapshot } from './autoBackupStore';
 import { getSupabaseClientSync, isSupabaseClientConfigured } from './supabase';
 import {
   CloudStorageFileItem,
@@ -1933,6 +1934,7 @@ export async function bulkDeleteProductsApi(ids: string[]): Promise<{ deletedCou
   assertPerm(db, user, 'inventory_manage');
   const idSet = new Set(ids.filter(Boolean));
   if (idSet.size === 0) return { deletedCount: 0 };
+  await captureSafetySnapshot(db, `Sebelum Hapus ${idSet.size} Barang`);
   const before = db.products.length;
   db.products = db.products.filter((p) => !idSet.has(p.id));
   const deletedCount = before - db.products.length;
@@ -2285,6 +2287,7 @@ export async function bulkDeleteBranchesApi(ids: string[]): Promise<{ deletedCou
   assertPerm(db, user, 'branches_manage');
   const idSet = new Set(ids.filter(Boolean));
   if (idSet.size === 0) return { deletedCount: 0 };
+  await captureSafetySnapshot(db, `Sebelum Hapus ${idSet.size} Cabang`);
   const before = db.branches.length;
   db.branches = db.branches.filter((b) => b.isMain || !idSet.has(b.id));
   const deletedCount = before - db.branches.length;
@@ -2376,6 +2379,7 @@ export async function bulkDeleteDistributorsApi(ids: string[]): Promise<{ delete
   assertPerm(db, user, 'distributors_manage');
   const idSet = new Set(ids.filter(Boolean));
   if (idSet.size === 0) return { deletedCount: 0 };
+  await captureSafetySnapshot(db, `Sebelum Hapus ${idSet.size} Distributor`);
   const before = db.distributors.length;
   db.distributors = db.distributors.filter((d) => !idSet.has(d.id));
   const deletedCount = before - db.distributors.length;
@@ -2455,6 +2459,7 @@ export async function bulkDeleteCategoriesApi(ids: string[]): Promise<{ deletedC
   assertPerm(db, user, 'inventory_manage');
   const idSet = new Set(ids.filter(Boolean));
   if (idSet.size === 0) return { deletedCount: 0 };
+  await captureSafetySnapshot(db, `Sebelum Hapus ${idSet.size} Kategori`);
   const before = db.categories.length;
   db.categories = db.categories.filter((c) => !idSet.has(c.id));
   const deletedCount = before - db.categories.length;
@@ -2526,6 +2531,7 @@ export async function bulkDeleteUnitsApi(ids: string[]): Promise<{ deletedCount:
   assertPerm(db, user, 'inventory_manage');
   const idSet = new Set(ids.filter(Boolean));
   if (idSet.size === 0) return { deletedCount: 0 };
+  await captureSafetySnapshot(db, `Sebelum Hapus ${idSet.size} Satuan`);
   const before = db.units.length;
   db.units = db.units.filter((u) => !idSet.has(u.id));
   const deletedCount = before - db.units.length;
@@ -2613,6 +2619,7 @@ export async function bulkDeleteMembersApi(ids: string[]): Promise<{ deletedCoun
   assertPerm(db, user, 'members_manage');
   const idSet = new Set(ids.filter(Boolean));
   if (idSet.size === 0) return { deletedCount: 0 };
+  await captureSafetySnapshot(db, `Sebelum Hapus ${idSet.size} Pelanggan`);
   const before = db.members.length;
   db.members = db.members.filter((m) => !idSet.has(m.id));
   const deletedCount = before - db.members.length;
@@ -4332,6 +4339,7 @@ export async function bulkDeleteSiplahOrdersApi(
   }
   const idSet = new Set(ids.filter(Boolean));
   if (idSet.size === 0) return { deletedCount: 0 };
+  await captureSafetySnapshot(db, `Sebelum Hapus ${idSet.size} Invoice SIPLah`);
   let deletedCount = 0;
   for (const order of db.siplahOrders) {
     if (idSet.has(order.id)) {
@@ -4828,6 +4836,7 @@ export async function bulkDeleteConsignmentsApi(
   }
   const idSet = new Set(ids.filter(Boolean));
   if (idSet.size === 0) return { deletedCount: 0 };
+  await captureSafetySnapshot(db, `Sebelum Hapus ${idSet.size} Nota Konsinyasi`);
   let deletedCount = 0;
   for (const rec of db.consignments) {
     if (idSet.has(rec.id)) {
@@ -4854,13 +4863,10 @@ export async function bulkDeleteConsignmentsApi(
 // =========================================================================
 // 9. BACKUP, RESTORE & DIRECT SUPABASE STORAGE
 // =========================================================================
-export async function downloadBackupApi(): Promise<Record<string, unknown>> {
-  const { db, user } = await requireActiveContext(false);
-  assertPerm(db, user, 'audit_backup');
-
-  const backupPayload = {
-    app: 'KasirNusa',
-    version: 2,
+function buildBackupPayload(db: PosDatabase): Record<string, unknown> {
+  return {
+    app: db.store.name || 'Aplikasi POS',
+    version: 3,
     exportedAt: new Date().toISOString(),
     data: {
       store: db.store,
@@ -4884,13 +4890,65 @@ export async function downloadBackupApi(): Promise<Record<string, unknown>> {
       auditLogs: db.auditLogs,
     },
   };
+}
+
+async function captureSafetySnapshot(db: PosDatabase, label: string): Promise<void> {
+  try {
+    const payload = buildBackupPayload(db);
+    await saveSafetySnapshot(label, payload);
+  } catch {
+    // Non-blocking safety snapshot
+  }
+}
+
+export async function createLocalRecoveryPointApi(
+  label = 'Titik Pemulihan Manual'
+): Promise<void> {
+  const { db, user } = await requireActiveContext(false);
+  assertPerm(db, user, 'audit_backup');
+  await captureSafetySnapshot(db, label);
+}
+
+export interface RestoreSummaryCounts {
+  products: number;
+  transactions: number;
+  members: number;
+  branches: number;
+  bundles: number;
+  siplahOrders: number;
+  consignments: number;
+  purchases: number;
+  distributors: number;
+  stockLogs: number;
+}
+
+function buildRestoreCounts(db: PosDatabase): RestoreSummaryCounts {
+  return {
+    products: db.products.length,
+    transactions: db.transactions.length,
+    members: db.members.length,
+    branches: db.branches.length,
+    bundles: db.bundles.length,
+    siplahOrders: db.siplahOrders.length,
+    consignments: db.consignments.length,
+    purchases: db.purchases.length,
+    distributors: db.distributors.length,
+    stockLogs: db.stockLogs.length,
+  };
+}
+
+export async function downloadBackupApi(): Promise<Record<string, unknown>> {
+  const { db, user } = await requireActiveContext(false);
+  assertPerm(db, user, 'audit_backup');
+
+  const backupPayload = buildBackupPayload(db);
 
   recordAuditLog(
     db,
     user,
     'system',
     'Unduh Backup Data',
-    `Mengekspor backup database lengkap (${db.products.length} barang, ${db.transactions.length} transaksi)`
+    `Mengekspor backup database lengkap (${db.products.length} barang, ${db.transactions.length} transaksi, ${db.siplahOrders.length} SIPLah, ${db.consignments.length} konsinyasi)`
   );
   await persistDb(db);
   return backupPayload;
@@ -4900,13 +4958,16 @@ export async function restoreBackupApi(
   backupJson: Record<string, unknown>
 ): Promise<{
   ok: boolean;
-  restoredCounts: { products: number; transactions: number; members: number; branches: number };
+  restoredCounts: RestoreSummaryCounts;
 }> {
   const { db, user } = await requireActiveContext(false);
   assertPerm(db, user, 'audit_backup');
   if (user.role !== 'owner' && !hasPermission(db, user, 'users_manage')) {
     throw new Error('Pemulihan (Restore) database hanya diizinkan untuk Pemilik (Owner) atau pengelola sistem.');
   }
+
+  // Auto-save current state right before restoring so restore itself is reversible
+  await captureSafetySnapshot(db, 'Sebelum Restore Database');
 
   const applied = applyBackupPayloadToDb(db, backupJson);
   if (!applied.ok) throw new Error(applied.error);
@@ -4916,17 +4977,12 @@ export async function restoreBackupApi(
     user,
     'system',
     'Restore Database',
-    `Memulihkan database dari file backup (${db.products.length} barang, ${db.transactions.length} transaksi)`
+    `Memulihkan database dari file backup (${db.products.length} barang, ${db.transactions.length} transaksi, ${db.siplahOrders.length} SIPLah, ${db.consignments.length} konsinyasi)`
   );
   await persistDb(db);
   return {
     ok: true,
-    restoredCounts: {
-      products: db.products.length,
-      transactions: db.transactions.length,
-      members: db.members.length,
-      branches: db.branches.length,
-    },
+    restoredCounts: buildRestoreCounts(db),
   };
 }
 
@@ -4958,7 +5014,7 @@ export async function listStorageFilesApi(
 
 export async function restoreCloudBackupApi(path: string): Promise<{
   ok: boolean;
-  restoredCounts: { products: number; transactions: number; members: number; branches: number };
+  restoredCounts: RestoreSummaryCounts;
 }> {
   const { db, user } = await requireActiveContext(false);
   assertPerm(db, user, 'audit_backup');
@@ -4966,6 +5022,7 @@ export async function restoreCloudBackupApi(path: string): Promise<{
     throw new Error('Pemulihan (Restore) database hanya diizinkan untuk Pemilik (Owner) atau pengelola sistem.');
   }
   const backupJson = await downloadJsonDirectFromSupabaseStorage(path);
+  await captureSafetySnapshot(db, 'Sebelum Restore dari Cloud');
   const applied = applyBackupPayloadToDb(db, backupJson);
   if (!applied.ok) throw new Error(applied.error);
   recordAuditLog(
@@ -4973,16 +5030,11 @@ export async function restoreCloudBackupApi(path: string): Promise<{
     user,
     'system',
     'Restore dari Cloud Storage',
-    `Memulihkan backup ${path} (${db.products.length} barang, ${db.transactions.length} transaksi)`
+    `Memulihkan backup ${path} (${db.products.length} barang, ${db.transactions.length} transaksi, ${db.siplahOrders.length} SIPLah, ${db.consignments.length} konsinyasi)`
   );
   await persistDb(db);
   return {
     ok: true,
-    restoredCounts: {
-      products: db.products.length,
-      transactions: db.transactions.length,
-      members: db.members.length,
-      branches: db.branches.length,
-    },
+    restoredCounts: buildRestoreCounts(db),
   };
 }

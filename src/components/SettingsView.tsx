@@ -37,6 +37,7 @@ import {
 import { formatDateTime, formatNumber, formatRupiah } from '../lib/pricing';
 import {
   CloudStorageFileItem,
+  createLocalRecoveryPointApi,
   deleteUserAccountApi,
   downloadBackupApi,
   listStorageFilesApi,
@@ -47,6 +48,13 @@ import {
   updateStoreSettingsApi,
   uploadStorageFileApi,
 } from '../lib/apiClient';
+import {
+  SafetySnapshotCounts,
+  SafetySnapshotRecord,
+  deleteSafetySnapshot,
+  extractBackupCounts,
+  listSafetySnapshots,
+} from '../lib/autoBackupStore';
 
 interface SettingsViewProps {
   currentUser: AuthUser;
@@ -56,15 +64,20 @@ interface SettingsViewProps {
   auditLogs: AuditLogRecord[];
   canManageUsers: boolean;
   canAuditBackup: boolean;
-  summaryCounts: {
-    products: number;
-    transactions: number;
-    members: number;
-    branches: number;
-    bundles: number;
-  };
+  initialTab?: 'users' | 'permissions' | 'store' | 'audit' | 'backup';
+  summaryCounts: SafetySnapshotCounts;
   onRefreshState: () => Promise<void>;
   onSeedDemo: () => Promise<void>;
+}
+
+function makeBackupFileName(storeName: string, suffix = ''): string {
+  const slug =
+    (storeName || 'toko')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'toko';
+  const stamp = new Date().toISOString().slice(0, 10);
+  return `backup-${slug}-${stamp}${suffix}.json`;
 }
 
 const ROLES: UserRole[] = ['owner', 'manager', 'cashier', 'warehouse'];
@@ -95,12 +108,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   auditLogs,
   canManageUsers,
   canAuditBackup,
+  initialTab,
   summaryCounts,
   onRefreshState,
   onSeedDemo,
 }) => {
   const [activeTab, setActiveTab] = useState<'users' | 'permissions' | 'store' | 'audit' | 'backup'>(
-    canManageUsers ? 'users' : 'audit'
+    initialTab || (canManageUsers ? 'users' : 'audit')
   );
 
   // Audit Log filter state
@@ -114,13 +128,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     fileName: string;
     exportedAt: string;
     storeName: string;
-    counts: {
-      products: number;
-      transactions: number;
-      members: number;
-      branches: number;
-      bundles: number;
-    };
+    counts: SafetySnapshotCounts;
     rawPayload: Record<string, unknown>;
   } | null>(null);
   const [restoring, setRestoring] = useState(false);
@@ -130,6 +138,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [loadingCloudBackups, setLoadingCloudBackups] = useState(false);
   const [uploadingCloudBackup, setUploadingCloudBackup] = useState(false);
   const [restoringCloudPath, setRestoringCloudPath] = useState<string | null>(null);
+  const [safetySnapshots, setSafetySnapshots] = useState<SafetySnapshotRecord[]>([]);
+  const [loadingSnapshots, setLoadingSnapshots] = useState(false);
+  const [savingSnapshot, setSavingSnapshot] = useState(false);
+  const [confirmRestoreSnapId, setConfirmRestoreSnapId] = useState<string | null>(null);
+  const [restoringSnapId, setRestoringSnapId] = useState<string | null>(null);
 
   // Users CRUD state
   const [userModalOpen, setUserModalOpen] = useState(false);
@@ -161,12 +174,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [seeding, setSeeding] = useState(false);
 
   useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
+
+  useEffect(() => {
     if (!canManageUsers && (activeTab === 'users' || activeTab === 'permissions' || activeTab === 'store')) {
-      setActiveTab('audit');
+      setActiveTab(canAuditBackup ? 'backup' : 'audit');
     } else if (!canAuditBackup && (activeTab === 'audit' || activeTab === 'backup')) {
       setActiveTab('users');
     }
   }, [canManageUsers, canAuditBackup, activeTab]);
+
+  const loadSafetySnapshots = async () => {
+    setLoadingSnapshots(true);
+    try {
+      const list = await listSafetySnapshots();
+      setSafetySnapshots(list);
+    } catch {
+      setSafetySnapshots([]);
+    } finally {
+      setLoadingSnapshots(false);
+    }
+  };
 
   const loadCloudBackups = async () => {
     setLoadingCloudBackups(true);
@@ -184,6 +215,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   useEffect(() => {
     if (activeTab === 'backup' && canAuditBackup) {
       loadCloudBackups();
+      loadSafetySnapshots();
     }
   }, [activeTab, canAuditBackup]);
 
@@ -373,9 +405,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      const stamp = new Date().toISOString().slice(0, 10);
+      const fileName = makeBackupFileName(store.name);
       a.href = url;
-      a.download = `kasirnusa-backup-${stamp}.json`;
+      a.download = fileName;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -383,7 +415,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await onRefreshState();
       setBackupNotice({
         type: 'ok',
-        text: `File cadangan kasirnusa-backup-${stamp}.json berhasil diunduh.`,
+        text: `File backup penuh ${fileName} berhasil diunduh. Simpan di folder aman / Google Drive / flashdisk.`,
       });
     } catch (err) {
       setBackupNotice({
@@ -392,6 +424,62 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
     } finally {
       setDownloadingBackup(false);
+    }
+  };
+
+  const handleSaveManualSnapshot = async () => {
+    setSavingSnapshot(true);
+    setBackupNotice(null);
+    try {
+      await createLocalRecoveryPointApi('Titik Pemulihan Manual');
+      await loadSafetySnapshots();
+      setBackupNotice({
+        type: 'ok',
+        text: 'Titik pemulihan cepat berhasil disimpan di perangkat ini.',
+      });
+    } catch (err) {
+      setBackupNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menyimpan titik pemulihan.',
+      });
+    } finally {
+      setSavingSnapshot(false);
+    }
+  };
+
+  const handleDownloadSnapshotJson = (snap: SafetySnapshotRecord) => {
+    const jsonStr = JSON.stringify(snap.payload, null, 2);
+    const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const fileName = makeBackupFileName(snap.storeName || store.name, `-recovery`);
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleRestoreSafetySnapshot = async (snap: SafetySnapshotRecord) => {
+    setRestoringSnapId(snap.id);
+    setBackupNotice(null);
+    try {
+      const res = await restoreBackupApi(snap.payload);
+      setConfirmRestoreSnapId(null);
+      await onRefreshState();
+      await loadSafetySnapshots();
+      setBackupNotice({
+        type: 'ok',
+        text: `Pemulihan otomatis berhasil! Dikembalikan ${formatNumber(res.restoredCounts.products)} barang, ${formatNumber(res.restoredCounts.transactions)} transaksi, ${formatNumber(res.restoredCounts.siplahOrders)} SIPLah, ${formatNumber(res.restoredCounts.consignments)} konsinyasi, dan ${formatNumber(res.restoredCounts.members)} pelanggan.`,
+      });
+    } catch (err) {
+      setBackupNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal memulihkan titik pemulihan.',
+      });
+    } finally {
+      setRestoringSnapId(null);
     }
   };
 
@@ -413,21 +501,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         !Array.isArray(dataObj.transactions)
       ) {
         throw new Error(
-          'Format file JSON tidak valid. Pastikan file berasal dari fitur Unduh Backup KasirNusa.'
+          'Format file JSON tidak valid. Pastikan file berasal dari fitur Unduh Backup (.json) aplikasi ini.'
         );
       }
-      const storeObj = dataObj.store as { name?: string };
+      const { storeName, counts } = extractBackupCounts(parsed);
       setRestorePreview({
         fileName: file.name,
         exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : '',
-        storeName: storeObj.name || 'KasirNusa',
-        counts: {
-          products: Array.isArray(dataObj.products) ? dataObj.products.length : 0,
-          transactions: Array.isArray(dataObj.transactions) ? dataObj.transactions.length : 0,
-          members: Array.isArray(dataObj.members) ? dataObj.members.length : 0,
-          branches: Array.isArray(dataObj.branches) ? dataObj.branches.length : 0,
-          bundles: Array.isArray(dataObj.bundles) ? dataObj.bundles.length : 0,
-        },
+        storeName: storeName || store.name || 'Toko',
+        counts,
         rawPayload: parsed,
       });
     } catch (err) {
@@ -451,9 +533,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const res = await restoreBackupApi(restorePreview.rawPayload);
       setRestorePreview(null);
       await onRefreshState();
+      await loadSafetySnapshots();
       setBackupNotice({
         type: 'ok',
-        text: `Restore berhasil! Dimuat ${formatNumber(res.restoredCounts.products)} barang, ${formatNumber(res.restoredCounts.transactions)} transaksi, ${formatNumber(res.restoredCounts.members)} pelanggan, dan ${formatNumber(res.restoredCounts.branches)} cabang. Akun pengguna tetap aman.`,
+        text: `Restore berhasil! Dimuat ${formatNumber(res.restoredCounts.products)} barang, ${formatNumber(res.restoredCounts.transactions)} transaksi, ${formatNumber(res.restoredCounts.siplahOrders)} SIPLah, ${formatNumber(res.restoredCounts.consignments)} konsinyasi, ${formatNumber(res.restoredCounts.members)} pelanggan, dan ${formatNumber(res.restoredCounts.branches)} cabang. Akun pengguna tetap aman.`,
       });
     } catch (err) {
       setBackupNotice({
@@ -477,10 +560,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
       }
       const contentBase64 = btoa(binary);
-      const stamp = new Date().toISOString().slice(0, 10);
+      const fileName = makeBackupFileName(store.name);
       const res = await uploadStorageFileApi({
         folder: 'backups',
-        fileName: `kasirnusa-backup-${stamp}.json`,
+        fileName,
         contentBase64,
         contentType: 'application/json',
       });
@@ -506,9 +589,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const res = await restoreCloudBackupApi(file.path);
       await onRefreshState();
+      await loadSafetySnapshots();
       setBackupNotice({
         type: 'ok',
-        text: `Restore dari Cloud Storage berhasil! Dimuat ${formatNumber(res.restoredCounts.products)} barang dan ${formatNumber(res.restoredCounts.transactions)} transaksi.`,
+        text: `Restore dari Cloud Storage berhasil! Dimuat ${formatNumber(res.restoredCounts.products)} barang, ${formatNumber(res.restoredCounts.transactions)} transaksi, ${formatNumber(res.restoredCounts.siplahOrders)} SIPLah, dan ${formatNumber(res.restoredCounts.consignments)} konsinyasi.`,
       });
     } catch (err) {
       setBackupNotice({
@@ -1233,36 +1317,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           {/* Current Database Snapshot */}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-            <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] p-4">
-              <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Data Barang</p>
-              <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-zinc-900 dark:text-zinc-100">
-                {formatNumber(summaryCounts.products)}
-              </p>
-            </div>
-            <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] p-4">
-              <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Transaksi</p>
-              <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-zinc-900 dark:text-zinc-100">
-                {formatNumber(summaryCounts.transactions)}
-              </p>
-            </div>
-            <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] p-4">
-              <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Pelanggan</p>
-              <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-zinc-900 dark:text-zinc-100">
-                {formatNumber(summaryCounts.members)}
-              </p>
-            </div>
-            <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] p-4">
-              <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Cabang</p>
-              <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-zinc-900 dark:text-zinc-100">
-                {formatNumber(summaryCounts.branches)}
-              </p>
-            </div>
-            <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] p-4">
-              <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Paket Bundling</p>
-              <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-zinc-900 dark:text-zinc-100">
-                {formatNumber(summaryCounts.bundles)}
-              </p>
-            </div>
+            {(
+              [
+                ['Data Barang', summaryCounts.products],
+                ['Transaksi Kasir', summaryCounts.transactions],
+                ['Invoice SIPLah', summaryCounts.siplahOrders],
+                ['Konsinyasi', summaryCounts.consignments],
+                ['Pelanggan', summaryCounts.members],
+                ['Pembelian', summaryCounts.purchases],
+                ['Distributor', summaryCounts.distributors],
+                ['Mutasi Stok', summaryCounts.stockLogs],
+                ['Cabang', summaryCounts.branches],
+                ['Paket Bundling', summaryCounts.bundles],
+              ] as Array<[string, number]>
+            ).map(([label, val]) => (
+              <div
+                key={label}
+                className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] p-3.5"
+              >
+                <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{label}</p>
+                <p className="mt-1 font-mono text-xl font-bold tabular-nums text-zinc-900 dark:text-zinc-100">
+                  {formatNumber(val)}
+                </p>
+              </div>
+            ))}
           </div>
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -1271,14 +1349,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div>
                 <div className="flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100">
                   <Download className="h-5 w-5 text-brand-700 dark:text-brand-500" />
-                  <h3 className="text-base font-semibold">Unduh Backup Database (JSON)</h3>
+                  <h3 className="text-base font-semibold">Unduh Backup Penuh (.JSON)</h3>
                 </div>
                 <p className="mt-2 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-                  Mencadangkan seluruh data operasional: profil toko, cabang, katalog buku &amp; ATK, harga, stok, distributor, pelanggan, transaksi penjualan, piutang B2B, shift kasir, retur, paket bundling, serta log audit ke satu file JSON terstruktur.
+                  Format <strong>JSON</strong> adalah format terbaik untuk backup penuh karena menyimpan <strong>100% seluruh data utuh tanpa hilang relasi</strong>: Master Data Barang &amp; multi-harga, stok per cabang, kategori, satuan, distributor, pelanggan, transaksi kasir, piutang B2B, invoice SIPLah, nota konsinyasi, pembelian, mutasi stok, shift kasir, retur, paket bundling, hingga pengaturan struk dalam 1 file.
                 </p>
                 <div className="mt-3 rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 p-3 text-[11px] text-zinc-600 dark:text-zinc-400">
                   <span className="font-semibold text-zinc-800 dark:text-zinc-200">Perlindungan Kredensial:</span>{' '}
-                  Demi keamanan, daftar akun login dan hash kata sandi tidak disertakan di dalam file backup.
+                  Demi keamanan, daftar akun login dan kata sandi tidak disertakan di file backup, dan saat restore akun Anda tetap aman.
                 </div>
               </div>
 
@@ -1286,10 +1364,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="button"
                 onClick={handleDownloadBackup}
                 disabled={downloadingBackup}
-                className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-brand-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-brand-800 disabled:opacity-60"
+                className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-brand-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-brand-800 disabled:opacity-60 cursor-pointer"
               >
                 <Download className="h-4 w-4" />
-                {downloadingBackup ? 'Menyiapkan File Backup...' : 'Unduh File Backup Sekarang'}
+                {downloadingBackup ? 'Menyiapkan File Backup...' : 'Unduh File Backup Penuh (.JSON)'}
               </button>
             </div>
 
@@ -1298,10 +1376,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div>
                 <div className="flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100">
                   <Upload className="h-5 w-5 text-amber-600 dark:text-amber-400" />
-                  <h3 className="text-base font-semibold">Pulihkan (Restore) dari File JSON</h3>
+                  <h3 className="text-base font-semibold">Pulihkan (Restore) dari File .JSON</h3>
                 </div>
                 <p className="mt-2 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-                  Unggah file cadangan JSON hasil ekspor KasirNusa untuk memulihkan data bisnis. Akun pengguna dan sesi login aktif Anda tidak akan tertimpa.
+                  Unggah file cadangan <strong>.json</strong> untuk mengembalikan seluruh data toko sekaligus jika terhapus tidak sengaja. Sebelum menimpa, sistem otomatis menyimpan titik pemulihan kondisi sekarang.
                 </p>
 
                 {!canRestoreBackup ? (
@@ -1321,7 +1399,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       type="button"
                       onClick={() => restoreFileInputRef.current?.click()}
                       disabled={restoring}
-                      className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900/50 px-4 py-3 text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 disabled:opacity-60"
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900/50 px-4 py-3 text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 disabled:opacity-60 cursor-pointer"
                     >
                       <Upload className="h-4 w-4" />
                       Pilih File Backup (.json)
@@ -1341,12 +1419,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-3 gap-2 text-[11px] font-mono tabular-nums text-amber-900 dark:text-amber-200">
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[11px] font-mono tabular-nums text-amber-900 dark:text-amber-200">
                           <div>Barang: {formatNumber(restorePreview.counts.products)}</div>
                           <div>Transaksi: {formatNumber(restorePreview.counts.transactions)}</div>
+                          <div>SIPLah: {formatNumber(restorePreview.counts.siplahOrders)}</div>
+                          <div>Konsinyasi: {formatNumber(restorePreview.counts.consignments)}</div>
                           <div>Pelanggan: {formatNumber(restorePreview.counts.members)}</div>
+                          <div>Pembelian: {formatNumber(restorePreview.counts.purchases)}</div>
+                          <div>Distributor: {formatNumber(restorePreview.counts.distributors)}</div>
+                          <div>Mutasi Stok: {formatNumber(restorePreview.counts.stockLogs)}</div>
                           <div>Cabang: {formatNumber(restorePreview.counts.branches)}</div>
-                          <div>Bundling: {formatNumber(restorePreview.counts.bundles)}</div>
                         </div>
 
                         <div className="flex items-center justify-end gap-2 pt-1">
@@ -1354,7 +1436,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             type="button"
                             onClick={() => setRestorePreview(null)}
                             disabled={restoring}
-                            className="rounded-lg border border-amber-300 dark:border-amber-800 px-3 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                            className="rounded-lg border border-amber-300 dark:border-amber-800 px-3 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 cursor-pointer"
                           >
                             Batal
                           </button>
@@ -1362,7 +1444,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             type="button"
                             onClick={handleConfirmRestore}
                             disabled={restoring}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-60"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
                           >
                             <Check className="h-3.5 w-3.5" />
                             {restoring ? 'Memulihkan Data...' : 'Konfirmasi & Pulihkan'}
@@ -1374,6 +1456,135 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
               </div>
             </div>
+          </div>
+
+          {/* Automatic Safety Recovery Points (Anti Salah Hapus) */}
+          <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] p-5 space-y-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <div className="flex items-center gap-2 text-zinc-900 dark:text-zinc-100">
+                  <History className="h-5 w-5 text-emerald-700 dark:text-emerald-400" />
+                  <h3 className="text-base font-semibold">
+                    Titik Pemulihan Otomatis (Anti Salah Hapus Semua)
+                  </h3>
+                </div>
+                <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">
+                  Setiap kali tombol <strong>Hapus Terpilih / Hapus Semua</strong> atau <strong>Restore</strong> dijalankan, aplikasi otomatis mencadangkan seluruh database ke perangkat ini sebelum data berubah (maksimal 6 titik terakhir).
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={loadSafetySnapshots}
+                  disabled={loadingSnapshots}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 px-3 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-60 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingSnapshots ? 'animate-spin' : ''}`} />
+                  Muat Ulang
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveManualSnapshot}
+                  disabled={savingSnapshot}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-60 cursor-pointer"
+                >
+                  <Database className="h-3.5 w-3.5" />
+                  {savingSnapshot ? 'Menyimpan...' : 'Simpan Titik Pemulihan'}
+                </button>
+              </div>
+            </div>
+
+            {loadingSnapshots ? (
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 py-4 text-center">
+                Memuat daftar titik pemulihan...
+              </p>
+            ) : safetySnapshots.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 px-4 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                Belum ada titik pemulihan lokal. Klik <strong>Simpan Titik Pemulihan</strong> sekarang, atau sistem akan otomatis membuatnya setiap sebelum Anda melakukan penghapusan massal.
+              </div>
+            ) : (
+              <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80 rounded-xl border border-zinc-200/80 dark:border-zinc-800 overflow-hidden">
+                {safetySnapshots.map((snap) => (
+                  <div
+                    key={snap.id}
+                    className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between px-4 py-3 text-xs bg-zinc-50/40 dark:bg-zinc-900/30"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                          {snap.label}
+                        </span>
+                        <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                          {formatDateTime(snap.createdAt)} · {(snap.sizeBytes / 1024).toFixed(1)} KB
+                        </span>
+                      </div>
+                      <p className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+                        {formatNumber(snap.counts.products)} barang ·{' '}
+                        {formatNumber(snap.counts.transactions)} transaksi ·{' '}
+                        {formatNumber(snap.counts.siplahOrders)} SIPLah ·{' '}
+                        {formatNumber(snap.counts.consignments)} konsinyasi ·{' '}
+                        {formatNumber(snap.counts.members)} pelanggan
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadSnapshotJson(snap)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        .JSON
+                      </button>
+
+                      {canRestoreBackup &&
+                        (confirmRestoreSnapId === snap.id ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleRestoreSafetySnapshot(snap)}
+                              disabled={restoringSnapId !== null}
+                              className="inline-flex items-center gap-1 rounded-lg bg-amber-600 hover:bg-amber-700 px-2.5 py-1.5 text-xs font-semibold text-white cursor-pointer disabled:opacity-60"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                              {restoringSnapId === snap.id ? 'Memulihkan...' : 'Ya, Pulihkan'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRestoreSnapId(null)}
+                              className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-2 py-1.5 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer"
+                            >
+                              Batal
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRestoreSnapId(snap.id)}
+                            disabled={restoringSnapId !== null}
+                            className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-2.5 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 cursor-pointer disabled:opacity-60"
+                          >
+                            <Upload className="h-3.5 w-3.5" />
+                            Pulihkan
+                          </button>
+                        ))}
+
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await deleteSafetySnapshot(snap.id);
+                          await loadSafetySnapshots();
+                        }}
+                        title="Hapus titik pemulihan ini"
+                        className="p-1.5 text-zinc-400 hover:text-rose-600 rounded-lg cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {cloudStorageEnabled && (

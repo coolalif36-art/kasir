@@ -100,6 +100,7 @@ type NavTabId =
   | 'labels'
   | 'reports'
   | 'receipt'
+  | 'backup'
   | 'settings';
 
 interface NavItem {
@@ -363,6 +364,12 @@ export default function App() {
         label: 'Nota & Printer',
         icon: Printer,
         visible: hasPerm('receipt_settings'),
+      },
+      {
+        id: 'backup',
+        label: 'Backup & Restore',
+        icon: Database,
+        visible: hasPerm('audit_backup'),
       },
       {
         id: 'settings',
@@ -1208,7 +1215,8 @@ export default function App() {
                 />
               )}
 
-              {activeTab === 'settings' && (hasPerm('users_manage') || hasPerm('audit_backup')) && (
+              {(activeTab === 'settings' || activeTab === 'backup') &&
+                (hasPerm('users_manage') || hasPerm('audit_backup')) && (
                 <SettingsView
                   currentUser={workspace.user}
                   store={workspace.store}
@@ -1217,12 +1225,24 @@ export default function App() {
                   auditLogs={workspace.auditLogs || []}
                   canManageUsers={hasPerm('users_manage')}
                   canAuditBackup={hasPerm('audit_backup')}
+                  initialTab={
+                    activeTab === 'backup'
+                      ? 'backup'
+                      : hasPerm('users_manage')
+                        ? 'users'
+                        : 'audit'
+                  }
                   summaryCounts={{
                     products: workspace.products.length,
                     transactions: workspace.transactions.length,
                     members: workspace.members.length,
                     branches: allBranches.length,
                     bundles: (workspace.bundles || []).length,
+                    siplahOrders: (workspace.siplahOrders || []).length,
+                    consignments: (workspace.consignments || []).length,
+                    purchases: (workspace.purchases || []).length,
+                    distributors: workspace.distributors.length,
+                    stockLogs: workspace.stockLogs.length,
                   }}
                   onRefreshState={refreshState}
                   onSeedDemo={handleSeedDemo}
