@@ -204,6 +204,17 @@ export interface LabelTemplate {
   updatedAt?: string;
 }
 
+export interface SkuSettings {
+  autoGenerate: boolean;
+  atkPrefix: string;
+  bookPrefix: string;
+  useCategoryCode: boolean;
+  separator: '-' | '' | '/';
+  digits: 3 | 4 | 5 | 6;
+  atkNextNumber: number;
+  bookNextNumber: number;
+}
+
 export interface StoreConfig {
   name: string;
   tagline?: string;
@@ -216,6 +227,7 @@ export interface StoreConfig {
   pointsPerAmount: number;
   seededDemo: boolean;
   receipt: ReceiptSettings;
+  skuSettings?: SkuSettings;
   labelTemplates?: LabelTemplate[];
   activeLabelTemplateId?: string;
   permissions: RolePermissionsMap;

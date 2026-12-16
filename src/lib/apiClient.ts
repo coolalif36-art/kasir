@@ -46,6 +46,7 @@ import {
   SiplahOrderRecord,
   SiplahOrderStatus,
   SiplahPoEntry,
+  SkuSettings,
   StockLogRecord,
   StockOpnameItem,
   StockOpnameRecord,
@@ -58,6 +59,7 @@ import {
   UserRole,
   resolveProductType,
 } from '../types/pos';
+import { generateNextSku, normalizeSkuSettings, resolveSkuSettings } from './skuGenerator';
 import { ExcelProductRow } from './excelImport';
 import { saveSafetySnapshot } from './autoBackupStore';
 import { getSupabaseClientSync, isSupabaseClientConfigured } from './supabase';
@@ -1786,7 +1788,23 @@ export async function saveProductApi(
   assertPerm(db, user, 'inventory_manage');
 
   const name = cleanStr(payload.name, 140);
-  const sku = cleanStr(payload.sku, 40).toUpperCase();
+  const skuSettings = resolveSkuSettings(db.store);
+  let sku = cleanStr(payload.sku, 40).toUpperCase();
+  if (!sku && !id && skuSettings.autoGenerate) {
+    const resolvedType = resolveProductType({
+      productType: payload.productType,
+      category: payload.category,
+      sku: '',
+      unit: payload.unit,
+    });
+    sku = generateNextSku({
+      products: db.products,
+      categories: db.categories,
+      mode: resolvedType,
+      categoryName: payload.category,
+      settings: skuSettings,
+    }).toUpperCase();
+  }
   if (name.length < 2) throw new Error('Nama barang minimal 2 karakter.');
   if (sku.length < 2) throw new Error('SKU barang wajib diisi.');
 
@@ -3729,6 +3747,17 @@ export async function updateLabelTemplatesApi(payload: {
   assertPerm(db, user, 'inventory_view');
   db.store.labelTemplates = Array.isArray(payload.labelTemplates) ? payload.labelTemplates : [];
   db.store.activeLabelTemplateId = cleanStr(payload.activeLabelTemplateId, 80);
+  db.store.updatedAt = new Date().toISOString();
+  await persistDb(db);
+  return { store: db.store };
+}
+
+export async function updateSkuSettingsApi(payload: SkuSettings): Promise<{ store: StoreConfig }> {
+  const { db, user } = await requireActiveContext(false);
+  if (!hasPermission(db, user, 'inventory_manage') && !hasPermission(db, user, 'users_manage')) {
+    throw new Error('Anda tidak memiliki izin untuk mengubah pengaturan kode SKU.');
+  }
+  db.store.skuSettings = normalizeSkuSettings(payload);
   db.store.updatedAt = new Date().toISOString();
   await persistDb(db);
   return { store: db.store };

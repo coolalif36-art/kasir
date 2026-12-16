@@ -11,7 +11,9 @@ import {
   History,
   Package,
   Plus,
+  RefreshCw,
   Search,
+  Settings2,
   Trash2,
   Upload,
   X,
@@ -55,6 +57,8 @@ import {
   TablePagination,
 } from './TablePagination';
 import { ProductMutationModal } from './ProductMutationModal';
+import { SkuSettingsModal } from './SkuSettingsModal';
+import { generateNextSku, resolveSkuSettings } from '../lib/skuGenerator';
 
 interface InventoryViewProps {
   store: StoreConfig;
@@ -122,12 +126,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out'>('all');
 
   const [productModalOpen, setProductModalOpen] = useState(false);
+  const [skuSettingsOpen, setSkuSettingsOpen] = useState(false);
   const [mutationProduct, setMutationProduct] = useState<Product | null>(null);
   const [formType, setFormType] = useState<ProductType>('atk');
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [form, setForm] = useState<ProductPayload>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const skuSettings = useMemo(() => resolveSkuSettings(store), [store]);
 
   const logCountByProductId = useMemo(() => {
     const map = new Map<string, number>();
@@ -343,6 +350,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   const validImportRows = useMemo(() => importRows.filter((r) => !r.error), [importRows]);
 
+  const buildAutoSku = (mode: ProductType, categoryName: string, overrideSettings = skuSettings) =>
+    generateNextSku({
+      products,
+      categories,
+      mode,
+      categoryName,
+      settings: overrideSettings,
+      excludeProductId: editingProduct?.id,
+    });
+
   const openCreateModal = (mode: ProductType) => {
     setEditingProduct(null);
     setFormType(mode);
@@ -354,13 +371,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       mode === 'book'
         ? unitOptions.find((u) => u.toLowerCase() === 'eksemplar') || unitOptions[0] || 'eksemplar'
         : unitOptions.find((u) => u.toLowerCase() === 'pcs') || unitOptions[0] || 'pcs';
-    const countForType = products.filter((p) => resolveProductType(p) === mode).length + 1;
+    const nextSku = skuSettings.autoGenerate
+      ? generateNextSku({
+          products,
+          categories,
+          mode,
+          categoryName: defaultCat,
+          settings: skuSettings,
+        })
+      : '';
     setForm({
       ...EMPTY_FORM,
       productType: mode,
       category: defaultCat,
       unit: defaultUnit,
-      sku: `${mode === 'book' ? 'BKU' : 'ATK'}-${String(countForType).padStart(3, '0')}`,
+      sku: nextSku,
       wholesaleMinQty: mode === 'book' ? 5 : 12,
     });
     setFormError(null);
@@ -383,10 +408,41 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       category: editingProduct ? prev.category : nextDefaultCat,
       unit: editingProduct ? prev.unit : nextDefaultUnit,
       sku:
-        !editingProduct && (prev.sku.startsWith('BKU-') || prev.sku.startsWith('ATK-'))
-          ? prev.sku.replace(/^(BKU|ATK)-/, `${nextType === 'book' ? 'BKU' : 'ATK'}-`)
+        !editingProduct && skuSettings.autoGenerate
+          ? generateNextSku({
+              products,
+              categories,
+              mode: nextType,
+              categoryName: nextDefaultCat,
+              settings: skuSettings,
+            })
           : prev.sku,
     }));
+  };
+
+  const handleRegenerateFormSku = () => {
+    const nextSku = buildAutoSku(formType, form.category);
+    setForm((prev) => ({ ...prev, sku: nextSku }));
+  };
+
+  const handleFormCategoryChange = (nextCategory: string) => {
+    setForm((prev) => {
+      const shouldUpdateSku =
+        !editingProduct && skuSettings.autoGenerate && skuSettings.useCategoryCode;
+      return {
+        ...prev,
+        category: nextCategory,
+        sku: shouldUpdateSku
+          ? generateNextSku({
+              products,
+              categories,
+              mode: formType,
+              categoryName: nextCategory,
+              settings: skuSettings,
+            })
+          : prev.sku,
+      };
+    });
   };
 
   const openEditModal = (product: Product) => {
@@ -683,6 +739,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
             {canManage && activeTab === 'catalog' && (
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSkuSettingsOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-zinc-800 dark:text-zinc-200 bg-white dark:bg-[#121620] border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Settings2 className="w-3.5 h-3.5 text-brand-700 dark:text-brand-500" />
+                  Setting SKU
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -1424,16 +1488,38 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                      Kode SKU Buku *
-                    </label>
-                    <input
-                      required
-                      maxLength={40}
-                      value={form.sku}
-                      onChange={(e) => setForm({ ...form, sku: e.target.value })}
-                      className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
-                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                        Kode SKU Buku *
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setSkuSettingsOpen(true)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-brand-700 dark:text-brand-400 hover:underline cursor-pointer"
+                      >
+                        <Settings2 className="w-3 h-3" />
+                        Setting SKU
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        required
+                        maxLength={40}
+                        value={form.sku}
+                        onChange={(e) => setForm({ ...form, sku: e.target.value })}
+                        placeholder="Otomatis / ketik SKU"
+                        className="flex-1 min-w-0 px-3 py-2 text-sm font-mono bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleRegenerateFormSku}
+                        title="Generate Kode SKU otomatis berikutnya"
+                        className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-200 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 border border-zinc-200/90 dark:border-zinc-700 rounded-lg shrink-0 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Auto
+                      </button>
+                    </div>
                   </div>
                   <div className="space-y-1">
                     <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
@@ -1478,7 +1564,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     <select
                       required
                       value={form.category}
-                      onChange={(e) => setForm({ ...form, category: e.target.value })}
+                      onChange={(e) => handleFormCategoryChange(e.target.value)}
                       className="w-full px-3 py-2 text-sm bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
                     >
                       <optgroup label="Kategori Buku">
@@ -1563,16 +1649,38 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                      Kode SKU *
-                    </label>
-                    <input
-                      required
-                      maxLength={40}
-                      value={form.sku}
-                      onChange={(e) => setForm({ ...form, sku: e.target.value })}
-                      className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
-                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                        Kode SKU *
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setSkuSettingsOpen(true)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-brand-700 dark:text-brand-400 hover:underline cursor-pointer"
+                      >
+                        <Settings2 className="w-3 h-3" />
+                        Setting SKU
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        required
+                        maxLength={40}
+                        value={form.sku}
+                        onChange={(e) => setForm({ ...form, sku: e.target.value })}
+                        placeholder="Otomatis / ketik SKU"
+                        className="flex-1 min-w-0 px-3 py-2 text-sm font-mono bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleRegenerateFormSku}
+                        title="Generate Kode SKU otomatis berikutnya"
+                        className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-200 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 border border-zinc-200/90 dark:border-zinc-700 rounded-lg shrink-0 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Auto
+                      </button>
+                    </div>
                   </div>
                   <div className="space-y-1">
                     <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
@@ -1593,7 +1701,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     <select
                       required
                       value={form.category}
-                      onChange={(e) => setForm({ ...form, category: e.target.value })}
+                      onChange={(e) => handleFormCategoryChange(e.target.value)}
                       className="w-full px-3 py-2 text-sm bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 border border-zinc-200/90 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
                     >
                       <optgroup label="ATK & Kategori Umum">
@@ -2137,6 +2245,29 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         deleting={bulkDeleting}
         onCancel={() => setBulkDeleteOpen(false)}
         onConfirm={handleBulkDeleteProducts}
+      />
+
+      <SkuSettingsModal
+        open={skuSettingsOpen}
+        store={store}
+        products={products}
+        categories={categories}
+        onClose={() => setSkuSettingsOpen(false)}
+        onRefreshState={onRefreshState}
+        onSaved={(saved) => {
+          if (productModalOpen && !editingProduct && saved.autoGenerate) {
+            setForm((prev) => ({
+              ...prev,
+              sku: generateNextSku({
+                products,
+                categories,
+                mode: formType,
+                categoryName: prev.category,
+                settings: saved,
+              }),
+            }));
+          }
+        }}
       />
     </div>
   );
