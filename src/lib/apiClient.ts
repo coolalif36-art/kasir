@@ -4135,6 +4135,14 @@ export async function saveSiplahOrderApi(
     throw new Error('Tambahkan minimal 1 baris PO SIPLah atau 1 barang orderan.');
   }
 
+  const normalizeSiplahPoKey = (raw: string): string => {
+    const upper = String(raw || '').toUpperCase().trim();
+    if (!upper || upper === '-' || upper === '—') return '';
+    const siplahCode = upper.match(/\bPO[A-Z0-9]{6,}\b/);
+    if (siplahCode) return siplahCode[0];
+    return upper.replace(/[^A-Z0-9]/g, '').trim();
+  };
+
   const totalSiplahInvoice = poEntries.reduce((sum, p) => sum + p.invoiceAmount, 0);
   const totalReceivedAmount = poEntries.reduce((sum, p) => sum + p.receivedAmount, 0);
   const totalServiceFee = poEntries.reduce((sum, p) => sum + p.serviceFeeAmount, 0);
@@ -4147,6 +4155,43 @@ export async function saveSiplahOrderApi(
 
   const refundAmount = totalReceivedAmount - goodsGrandTotal - serviceGrandTotal;
   const status: SiplahOrderStatus = payload.status || 'sent';
+
+  // Prevent duplicate PO numbers across active (non-voided) SIPLah orders and within the same invoice
+  if (status !== 'voided' && poEntries.length > 0) {
+    const existingPoOwner = new Map<string, { invoiceNumber: string; schoolName: string }>();
+    for (const existingOrder of db.siplahOrders) {
+      if (existingOrder.status === 'voided') continue;
+      if (id && existingOrder.id === id) continue;
+      for (const existingPo of existingOrder.poEntries || []) {
+        const key = normalizeSiplahPoKey(existingPo.keterangan);
+        if (key && !existingPoOwner.has(key)) {
+          existingPoOwner.set(key, {
+            invoiceNumber: existingOrder.invoiceNumber,
+            schoolName: existingOrder.schoolName,
+          });
+        }
+      }
+    }
+
+    const seenInPayload = new Set<string>();
+    for (const po of poEntries) {
+      const key = normalizeSiplahPoKey(po.keterangan);
+      if (!key) continue;
+      if (seenInPayload.has(key)) {
+        throw new Error(
+          `Nomor PO "${po.keterangan}" sudah diinput ganda di invoice yang sama. Hapus salah satu baris PO yang sama.`
+        );
+      }
+      seenInPayload.add(key);
+
+      const owner = existingPoOwner.get(key);
+      if (owner) {
+        throw new Error(
+          `Nomor PO "${po.keterangan}" ini sudah diinput sebelumnya (${owner.invoiceNumber} — ${owner.schoolName}). Nomor PO yang sama tidak bisa diinput lagi.`
+        );
+      }
+    }
+  }
 
   if (id) {
     const existing = db.siplahOrders.find((s) => s.id === id);

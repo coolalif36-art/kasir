@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Building2,
   CheckCircle2,
   ChevronDown,
@@ -43,6 +44,7 @@ import {
 } from '../lib/siplahPdfImporter';
 import {
   ParsedSiplahExcelResult,
+  normalizePoKey,
   normalizeSchoolKey,
   parseSiplahExcelFile,
 } from '../lib/siplahExcelImporter';
@@ -619,6 +621,68 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
     ]);
   };
 
+  // Lookup of PO numbers already saved in active (non-voided) SIPLah orders (excluding current order when editing)
+  const existingPoMap = useMemo(() => {
+    const map = new Map<string, { orderId: string; invoiceNumber: string; schoolName: string }>();
+    for (const ord of siplahOrders) {
+      if (ord.status === 'voided') continue;
+      if (editingOrder && ord.id === editingOrder.id) continue;
+      for (const po of ord.poEntries || []) {
+        const key = normalizePoKey(po.keterangan);
+        if (key && !map.has(key)) {
+          map.set(key, {
+            orderId: ord.id,
+            invoiceNumber: ord.invoiceNumber,
+            schoolName: ord.schoolName,
+          });
+        }
+      }
+    }
+    return map;
+  }, [siplahOrders, editingOrder]);
+
+  // Real-time duplicate detection per PO row in the Create/Edit modal
+  const formPoConflicts = useMemo(() => {
+    const conflicts: Record<
+      string,
+      {
+        type: 'existing' | 'duplicate_in_form';
+        poLabel: string;
+        message: string;
+      }
+    > = {};
+    if (formStatus === 'voided') return conflicts;
+
+    const firstRowByKey = new Map<string, string>();
+    for (const po of formPoEntries) {
+      const key = normalizePoKey(po.keterangan);
+      if (!key) continue;
+
+      const existingOwner = existingPoMap.get(key);
+      if (existingOwner) {
+        conflicts[po.id] = {
+          type: 'existing',
+          poLabel: po.keterangan.trim(),
+          message: `Nomor PO ini sudah diinput (${existingOwner.invoiceNumber} · ${existingOwner.schoolName})`,
+        };
+        continue;
+      }
+
+      if (firstRowByKey.has(key)) {
+        conflicts[po.id] = {
+          type: 'duplicate_in_form',
+          poLabel: po.keterangan.trim(),
+          message: 'Nomor PO ini sudah diinput di baris lain pada form ini',
+        };
+      } else {
+        firstRowByKey.set(key, po.id);
+      }
+    }
+    return conflicts;
+  }, [formPoEntries, existingPoMap, formStatus]);
+
+  const formPoConflictList = useMemo(() => Object.values(formPoConflicts), [formPoConflicts]);
+
   const addProductToGoods = (prod: Product) => {
     const defaultPrice = prod.priceGold > 0 ? prod.priceGold : prod.priceRetail;
     setFormGoodsItems((prev) => {
@@ -883,6 +947,48 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
         );
       }
 
+      // Filter out PO numbers that already exist in active SIPLah orders (or already typed in open form)
+      const knownPoMap = new Map<string, { invoiceNumber: string; schoolName: string }>();
+      for (const ord of siplahOrders) {
+        if (ord.status === 'voided') continue;
+        if (modalOpen && editingOrder && ord.id === editingOrder.id) continue;
+        for (const po of ord.poEntries || []) {
+          const k = normalizePoKey(po.keterangan);
+          if (k && !knownPoMap.has(k)) {
+            knownPoMap.set(k, { invoiceNumber: ord.invoiceNumber, schoolName: ord.schoolName });
+          }
+        }
+      }
+      if (modalOpen) {
+        for (const po of formPoEntries) {
+          const k = normalizePoKey(po.keterangan);
+          if (k && !knownPoMap.has(k)) {
+            knownPoMap.set(k, { invoiceNumber: 'Form saat ini', schoolName: formSchoolName || '-' });
+          }
+        }
+      }
+
+      const uniqueImportedPos: DraftPoRow[] = [];
+      const skippedDuplicatePos: string[] = [];
+      const seenImportedKeys = new Set<string>();
+      for (const po of importedPos) {
+        const k = normalizePoKey(po.keterangan);
+        if (k && (knownPoMap.has(k) || seenImportedKeys.has(k))) {
+          skippedDuplicatePos.push(po.keterangan.trim());
+          continue;
+        }
+        if (k) seenImportedKeys.add(k);
+        uniqueImportedPos.push(po);
+      }
+
+      if (uniqueImportedPos.length === 0) {
+        const sample = skippedDuplicatePos.slice(0, 3).join(', ');
+        const extra = skippedDuplicatePos.length > 3 ? ` (+${skippedDuplicatePos.length - 3} lainnya)` : '';
+        throw new Error(
+          `Nomor PO ini sudah diinput sebelumnya (${sample}${extra}) dan tidak bisa diinput lagi.`
+        );
+      }
+
       const mappedGoods = mapParsedPdfGoodsToDraft(importedPdfGoods);
       const matchedCount = mappedGoods.filter((g) => Boolean(g.productId)).length;
 
@@ -891,7 +997,7 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
           const nonEmpty = prev.filter(
             (p) => p.keterangan.trim() || p.invoiceAmount > 0 || p.receivedAmount > 0
           );
-          return [...nonEmpty, ...importedPos];
+          return [...nonEmpty, ...uniqueImportedPos];
         });
         if (!formSchoolName.trim() && detectedSchool) {
           setFormSchoolName(detectedSchool);
@@ -904,7 +1010,7 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
         }
       } else {
         openCreateModal({
-          pos: importedPos,
+          pos: uniqueImportedPos,
           school: detectedSchool,
           marketplace: detectedMarketplace,
           invoiceDate: detectedDate,
@@ -918,10 +1024,14 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
         mappedGoods.length > 0
           ? ` ${mappedGoods.length} barang otomatis terisi (${matchedCount} cocok Master Data & siap potong stok saat disimpan).`
           : ' Pilih barang dari Master Data di bagian Invoice Barang agar stok otomatis terpotong.';
+      const skippedHint =
+        skippedDuplicatePos.length > 0
+          ? ` (${skippedDuplicatePos.length} Nomor PO dilewati karena sudah pernah diinput: ${skippedDuplicatePos.slice(0, 2).join(', ')}${skippedDuplicatePos.length > 2 ? ', ...' : ''}).`
+          : '';
 
       setNotice({
         type: 'ok',
-        text: `Berhasil mengimpor ${importedPos.length} baris PO dari ${fileSummary}.${goodsHint}`,
+        text: `Berhasil mengimpor ${uniqueImportedPos.length} baris PO dari ${fileSummary}.${goodsHint}${skippedHint}`,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal membaca file ekspor SIPLah.';
@@ -937,6 +1047,14 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
   };
 
   const handleSaveOrder = async (printAfterSave: boolean) => {
+    if (formPoConflictList.length > 0) {
+      const first = formPoConflictList[0];
+      setFormError(
+        `Tidak bisa disimpan: Nomor PO "${first.poLabel}" ini sudah diinput sebelumnya (${first.message.replace(/^Nomor PO ini sudah diinput\s*/, '')}). Nomor PO yang sama tidak bisa diinput lagi.`
+      );
+      return;
+    }
+
     setSaving(true);
     setFormError(null);
     try {
@@ -2373,6 +2491,24 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                   </div>
                 </div>
 
+                {formPoConflictList.length > 0 && (
+                  <div className="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                    <div>
+                      <div className="font-semibold">
+                        Nomor PO ini sudah diinput dan tidak bisa diinput lagi:
+                      </div>
+                      <div className="mt-0.5 space-y-0.5">
+                        {formPoConflictList.map((c, cIdx) => (
+                          <div key={`${c.poLabel}-${cIdx}`}>
+                            <span className="font-mono font-semibold">{c.poLabel}</span> — {c.message}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <div className="overflow-x-auto border border-zinc-200/90 dark:border-zinc-800 rounded-xl">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
@@ -2393,26 +2529,42 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                           ((Number(po.receivedAmount) || 0) * (Number(po.serviceFeePercent) || 0)) /
                             100
                         );
+                        const poConflict = formPoConflicts[po.id];
                         return (
-                          <tr key={po.id}>
+                          <tr
+                            key={po.id}
+                            className={poConflict ? 'bg-rose-50/40 dark:bg-rose-950/20' : ''}
+                          >
                             <td className="py-2 px-2.5 text-center font-mono text-zinc-500">
                               {idx + 1}
                             </td>
                             <td className="py-1.5 px-2">
                               <input
                                 value={po.keterangan}
-                                onChange={(e) =>
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
                                   setFormPoEntries((prev) =>
                                     prev.map((row) =>
                                       row.id === po.id
-                                        ? { ...row, keterangan: e.target.value }
+                                        ? { ...row, keterangan: nextVal }
                                         : row
                                     )
-                                  )
-                                }
+                                  );
+                                  if (formError) setFormError(null);
+                                }}
                                 placeholder="PO6AED41BEA8DB7 / 24-11-26"
-                                className="w-full px-2.5 py-1.5 font-mono text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:border-brand-600"
+                                className={`w-full px-2.5 py-1.5 font-mono text-xs rounded-lg focus:outline-none ${
+                                  poConflict
+                                    ? 'bg-rose-50 dark:bg-rose-950/40 border border-rose-500 text-rose-800 dark:text-rose-200 focus:border-rose-600'
+                                    : 'bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 focus:border-brand-600'
+                                }`}
                               />
+                              {poConflict && (
+                                <p className="mt-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                                  <span>{poConflict.message}</span>
+                                </p>
+                              )}
                             </td>
                             <td className="py-1.5 px-2">
                               <input

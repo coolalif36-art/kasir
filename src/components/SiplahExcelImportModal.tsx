@@ -213,6 +213,17 @@ export const SiplahExcelImportModal: React.FC<SiplahExcelImportModalProps> = ({
   };
 
   const toggleSelectSchool = (key: string) => {
+    const target = drafts.find((d) => d.key === key);
+    if (!target) return;
+    const isAllDuplicate = target.group.newCount === 0 && target.group.updateCount === 0;
+    if (isAllDuplicate && !target.selected) {
+      const samplePo = target.group.pos.map((p) => p.poNumber).slice(0, 2).join(', ');
+      setErrorMsg(
+        `Nomor PO ${samplePo || target.group.schoolName} ini sudah diinput sebelumnya (${target.group.matchedExistingInvoiceNumber || 'Invoice tersimpan'}) dan tidak bisa diinput lagi.`
+      );
+      return;
+    }
+    setErrorMsg(null);
     setDrafts((prev) =>
       prev.map((d) => (d.key === key ? { ...d, selected: !d.selected } : d))
     );
@@ -461,11 +472,14 @@ export const SiplahExcelImportModal: React.FC<SiplahExcelImportModalProps> = ({
           continue;
         }
 
-        // Otherwise create a brand new SIPLah invoice for this school (include new POs, or all if user explicitly checked it)
-        const posToUse =
-          group.newCount > 0
-            ? group.pos.filter((p) => p.syncAction !== 'duplicate')
-            : group.pos;
+        // Otherwise create a brand new SIPLah invoice for this school (strictly exclude already-inputted duplicate POs)
+        const posToUse = group.pos.filter((p) => p.syncAction !== 'duplicate');
+        if (posToUse.length === 0) {
+          const samplePo = group.pos.map((p) => p.poNumber).slice(0, 2).join(', ');
+          throw new Error(
+            `Nomor PO ${samplePo} (${group.schoolName}) ini sudah diinput sebelumnya dan tidak bisa diinput lagi.`
+          );
+        }
 
         const allSettled = posToUse.every((p) => p.receivedAmount > 0);
         const invoiceNumber = generateInvoiceNo(seqOffset);
@@ -744,9 +758,9 @@ export const SiplahExcelImportModal: React.FC<SiplahExcelImportModalProps> = ({
                               Sinkron Dana Cair ke {group.matchedExistingInvoiceNumber}
                             </span>
                           ) : isAllDuplicate ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded-md bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300">
                               <CheckCircle2 className="w-3 h-3" />
-                              Sudah Tercatat ({group.matchedExistingInvoiceNumber})
+                              Nomor PO Sudah Diinput ({group.matchedExistingInvoiceNumber})
                             </span>
                           ) : isUnsettled ? (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300">
@@ -805,12 +819,20 @@ export const SiplahExcelImportModal: React.FC<SiplahExcelImportModalProps> = ({
 
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          if (isAllDuplicate) {
+                            const samplePo = group.pos.map((p) => p.poNumber).slice(0, 2).join(', ');
+                            setErrorMsg(
+                              `Nomor PO ${samplePo} ini sudah diinput sebelumnya (${group.matchedExistingInvoiceNumber || 'Invoice tersimpan'}) dan tidak bisa diinput lagi.`
+                            );
+                            return;
+                          }
+                          const usablePos = group.pos.filter((p) => p.syncAction !== 'duplicate');
                           onOpenFullFormForGroup({
                             school: group.schoolName,
                             marketplace: globalMarketplace,
                             invoiceDate: group.latestDate,
-                            pos: group.pos.map((po) => ({
+                            pos: usablePos.map((po) => ({
                               id: makeLocalId('po'),
                               keterangan: po.poNumber,
                               serviceFeePercent: draft.serviceFeePercent,
@@ -819,8 +841,8 @@ export const SiplahExcelImportModal: React.FC<SiplahExcelImportModalProps> = ({
                               picName: draft.picName || po.picName,
                             })),
                             goods: draft.goodsItems,
-                          })
-                        }
+                          });
+                        }}
                         className="px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
                       >
                         Buka Form Lengkap
@@ -857,8 +879,8 @@ export const SiplahExcelImportModal: React.FC<SiplahExcelImportModalProps> = ({
                                   </span>
                                 )}
                                 {po.syncAction === 'duplicate' && (
-                                  <span className="ml-1.5 text-[10px] font-sans text-zinc-400">
-                                    (Sudah ada)
+                                  <span className="ml-1.5 text-[10px] font-sans font-semibold text-rose-600 dark:text-rose-400">
+                                    (Nomor PO sudah diinput)
                                   </span>
                                 )}
                               </td>

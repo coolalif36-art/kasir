@@ -80,10 +80,11 @@ export function normalizeSchoolKey(name: string): string {
 }
 
 export function normalizePoKey(po: string): string {
-  return po
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '')
-    .trim();
+  const upper = String(po || '').toUpperCase().trim();
+  if (!upper || upper === '-' || upper === '—') return '';
+  const siplahCode = upper.match(/\bPO[A-Z0-9]{6,}\b/);
+  if (siplahCode) return siplahCode[0];
+  return upper.replace(/[^A-Z0-9]/g, '').trim();
 }
 
 export function parseExcelNumericCell(val: unknown): number {
