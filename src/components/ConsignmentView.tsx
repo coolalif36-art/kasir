@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  BarChart3,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -57,6 +58,7 @@ interface ConsignmentViewProps {
   canManage: boolean;
   canDelete: boolean;
   onRefreshState: () => Promise<void>;
+  onOpenReport?: () => void;
 }
 
 interface DraftConsignItem {
@@ -117,6 +119,7 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
   canManage,
   canDelete,
   onRefreshState,
+  onOpenReport,
 }) => {
   const [viewMode, setViewMode] = useState<'partner' | 'sales' | 'list'>('partner');
   const [search, setSearch] = useState('');
@@ -792,16 +795,28 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
           </p>
         </div>
 
-        {canManage && (
-          <button
-            type="button"
-            onClick={() => openCreateModal()}
-            className="inline-flex items-center gap-2 rounded-xl bg-brand-700 hover:bg-brand-800 px-4 py-2 text-xs font-semibold text-white whitespace-nowrap cursor-pointer self-start sm:self-auto"
-          >
-            <Plus className="h-4 w-4" />
-            Titip Barang Baru (Drop Sales)
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {onOpenReport && (
+            <button
+              type="button"
+              onClick={onOpenReport}
+              className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 px-3.5 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-200 whitespace-nowrap cursor-pointer"
+            >
+              <BarChart3 className="h-4 w-4 text-brand-700 dark:text-brand-400" />
+              Laporan Konsinyasi
+            </button>
+          )}
+          {canManage && (
+            <button
+              type="button"
+              onClick={() => openCreateModal()}
+              className="inline-flex items-center gap-2 rounded-xl bg-brand-700 hover:bg-brand-800 px-4 py-2 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="h-4 w-4" />
+              Titip Barang Baru (Drop Sales)
+            </button>
+          )}
+        </div>
       </div>
 
       {notice && (

@@ -78,6 +78,7 @@ import { ReturnsView } from './components/ReturnsView';
 import { BundlesView } from './components/BundlesView';
 import { SiplahView } from './components/SiplahView';
 import { ConsignmentView } from './components/ConsignmentView';
+import { ConsignmentReportView } from './components/ConsignmentReportView';
 import { PdfPreviewModal } from './components/PdfPreviewModal';
 
 type NavTabId =
@@ -86,6 +87,7 @@ type NavTabId =
   | 'sales_data'
   | 'siplah'
   | 'consignments'
+  | 'consignment_reports'
   | 'receivables'
   | 'returns'
   | 'bundles'
@@ -334,6 +336,16 @@ export default function App() {
           hasPerm('stock_adjust') ||
           hasPerm('receivables_manage') ||
           hasPerm('reports_view'),
+      },
+      {
+        id: 'consignment_reports',
+        label: 'Laporan Konsinyasi',
+        icon: BarChart3,
+        visible:
+          hasPerm('reports_view') ||
+          hasPerm('pos_checkout') ||
+          hasPerm('stock_adjust') ||
+          hasPerm('receivables_manage'),
       },
       {
         id: 'receivables',
@@ -1134,6 +1146,24 @@ export default function App() {
                     }
                     canDelete={hasPerm('transactions_void') || hasPerm('stock_adjust')}
                     onRefreshState={refreshState}
+                    onOpenReport={() => setActiveTab('consignment_reports')}
+                  />
+                )}
+
+              {activeTab === 'consignment_reports' &&
+                (hasPerm('reports_view') ||
+                  hasPerm('pos_checkout') ||
+                  hasPerm('stock_adjust') ||
+                  hasPerm('receivables_manage')) && (
+                  <ConsignmentReportView
+                    store={workspace.store}
+                    branches={allBranches}
+                    activeBranch={activeBranch}
+                    isBranchLocked={isBranchLocked}
+                    products={workspace.products}
+                    consignments={workspace.consignments || []}
+                    canViewProfit={hasPerm('reports_profit')}
+                    onOpenConsignments={() => setActiveTab('consignments')}
                   />
                 )}
 
