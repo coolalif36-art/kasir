@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ClipboardCheck,
   FileText,
   Package,
@@ -11,6 +13,7 @@ import {
   Store,
   Trash2,
   Truck,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -114,9 +117,12 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
   canDelete,
   onRefreshState,
 }) => {
+  const [viewMode, setViewMode] = useState<'partner' | 'sales' | 'list'>('partner');
   const [search, setSearch] = useState('');
+  const [partnerFilter, setPartnerFilter] = useState<string>('all');
   const [salesFilter, setSalesFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | ConsignmentStatus>('all');
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [currentPage, setCurrentPage] = useState(1);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
@@ -196,11 +202,25 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, 'id'));
   }, [consignments, members]);
 
+  const uniquePartnerNames = useMemo(() => {
+    const set = new Set<string>();
+    consignments.forEach((c) => {
+      if (c.partnerStoreName.trim()) set.add(c.partnerStoreName.trim());
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'id'));
+  }, [consignments]);
+
   const filteredConsignments = useMemo(() => {
     const q = search.trim().toLowerCase();
     return consignments.filter((rec) => {
       if (statusFilter !== 'all' && rec.status !== statusFilter) return false;
       if (salesFilter !== 'all' && rec.salesName.trim() !== salesFilter) return false;
+      if (
+        partnerFilter !== 'all' &&
+        rec.partnerStoreName.trim().toLowerCase() !== partnerFilter.toLowerCase()
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         rec.consignmentNumber.toLowerCase().includes(q) ||
@@ -210,11 +230,146 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
         rec.items.some((it) => it.name.toLowerCase().includes(q) || it.sku.toLowerCase().includes(q))
       );
     });
-  }, [consignments, search, salesFilter, statusFilter]);
+  }, [consignments, search, partnerFilter, salesFilter, statusFilter]);
+
+  const partnerGroups = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        partnerName: string;
+        phone: string;
+        address: string;
+        salesList: Set<string>;
+        records: ConsignmentRecord[];
+        activeCount: number;
+        settledCount: number;
+        totalConsignedQty: number;
+        totalSoldQty: number;
+        totalReturnedQty: number;
+        totalRemainingQty: number;
+        totalNetReceivable: number;
+        totalPaid: number;
+        totalRemainingPayment: number;
+      }
+    >();
+
+    for (const rec of filteredConsignments) {
+      const key = rec.partnerStoreName.trim().toLowerCase() || rec.id;
+      let grp = map.get(key);
+      if (!grp) {
+        grp = {
+          key,
+          partnerName: rec.partnerStoreName.trim() || 'Toko Mitra',
+          phone: rec.partnerPhone || '',
+          address: rec.partnerAddress || '',
+          salesList: new Set<string>(),
+          records: [],
+          activeCount: 0,
+          settledCount: 0,
+          totalConsignedQty: 0,
+          totalSoldQty: 0,
+          totalReturnedQty: 0,
+          totalRemainingQty: 0,
+          totalNetReceivable: 0,
+          totalPaid: 0,
+          totalRemainingPayment: 0,
+        };
+        map.set(key, grp);
+      }
+      grp.records.push(rec);
+      if (!grp.phone && rec.partnerPhone) grp.phone = rec.partnerPhone;
+      if (!grp.address && rec.partnerAddress) grp.address = rec.partnerAddress;
+      if (rec.salesName.trim()) grp.salesList.add(rec.salesName.trim());
+      if (rec.status !== 'voided') {
+        if (rec.status === 'settled') grp.settledCount += 1;
+        else grp.activeCount += 1;
+        grp.totalConsignedQty += rec.totalConsignedQty;
+        grp.totalSoldQty += rec.totalSoldQty;
+        grp.totalReturnedQty += rec.totalReturnedQty;
+        grp.totalRemainingQty += rec.totalRemainingQty;
+        grp.totalNetReceivable += rec.netReceivableAmount;
+        grp.totalPaid += rec.amountPaid;
+        grp.totalRemainingPayment += rec.remainingPayment;
+      }
+    }
+
+    return Array.from(map.values()).sort((a, b) => {
+      if (b.activeCount !== a.activeCount) return b.activeCount - a.activeCount;
+      return a.partnerName.localeCompare(b.partnerName, 'id');
+    });
+  }, [filteredConsignments]);
+
+  const salesGroups = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        salesName: string;
+        partnerNames: Set<string>;
+        records: ConsignmentRecord[];
+        activeCount: number;
+        settledCount: number;
+        totalConsignedQty: number;
+        totalSoldQty: number;
+        totalReturnedQty: number;
+        totalRemainingQty: number;
+        totalNetReceivable: number;
+        totalPaid: number;
+        totalRemainingPayment: number;
+      }
+    >();
+
+    for (const rec of filteredConsignments) {
+      const cleanSales = rec.salesName.trim() || 'Tanpa Nama Sales';
+      const key = cleanSales.toLowerCase();
+      let grp = map.get(key);
+      if (!grp) {
+        grp = {
+          key,
+          salesName: cleanSales,
+          partnerNames: new Set<string>(),
+          records: [],
+          activeCount: 0,
+          settledCount: 0,
+          totalConsignedQty: 0,
+          totalSoldQty: 0,
+          totalReturnedQty: 0,
+          totalRemainingQty: 0,
+          totalNetReceivable: 0,
+          totalPaid: 0,
+          totalRemainingPayment: 0,
+        };
+        map.set(key, grp);
+      }
+      grp.records.push(rec);
+      if (rec.partnerStoreName.trim()) grp.partnerNames.add(rec.partnerStoreName.trim());
+      if (rec.status !== 'voided') {
+        if (rec.status === 'settled') grp.settledCount += 1;
+        else grp.activeCount += 1;
+        grp.totalConsignedQty += rec.totalConsignedQty;
+        grp.totalSoldQty += rec.totalSoldQty;
+        grp.totalReturnedQty += rec.totalReturnedQty;
+        grp.totalRemainingQty += rec.totalRemainingQty;
+        grp.totalNetReceivable += rec.netReceivableAmount;
+        grp.totalPaid += rec.amountPaid;
+        grp.totalRemainingPayment += rec.remainingPayment;
+      }
+    }
+
+    return Array.from(map.values()).sort((a, b) => {
+      if (b.activeCount !== a.activeCount) return b.activeCount - a.activeCount;
+      return a.salesName.localeCompare(b.salesName, 'id');
+    });
+  }, [filteredConsignments]);
+
+  const toggleGroupExpand = (key: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [search, salesFilter, statusFilter]);
+  }, [search, partnerFilter, salesFilter, statusFilter, viewMode]);
 
   useEffect(() => {
     const valid = new Set(consignments.map((c) => c.id));
@@ -340,17 +495,25 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
     };
   }, [visitTarget, visitRows, visitCommissionPct, visitPaymentReceived]);
 
-  const openCreateModal = () => {
+  const openCreateModal = (prefill?: {
+    partnerName?: string;
+    partnerPhone?: string;
+    partnerAddress?: string;
+    salesName?: string;
+  }) => {
     const today = new Date();
     const nextCheck = new Date(today.getTime() + 14 * 86400 * 1000);
     setFormBranchId(activeBranch.id);
     setFormDate(today.toISOString().slice(0, 10));
     setFormDueDate(nextCheck.toISOString().slice(0, 10));
-    setFormPartnerName('');
-    setFormPartnerPhone('');
-    setFormPartnerAddress('');
-    setFormPartnerMemberId('');
-    setFormSalesName(uniqueSalesNames[0] || '');
+    setFormPartnerName(prefill?.partnerName || '');
+    setFormPartnerPhone(prefill?.partnerPhone || '');
+    setFormPartnerAddress(prefill?.partnerAddress || '');
+    const matchedMember = prefill?.partnerName
+      ? members.find((m) => m.name.toLowerCase() === prefill.partnerName?.trim().toLowerCase())
+      : undefined;
+    setFormPartnerMemberId(matchedMember?.id || '');
+    setFormSalesName(prefill?.salesName || uniqueSalesNames[0] || '');
     setFormCommissionPct(0);
     setFormNotes('');
     setFormItems([]);
@@ -430,7 +593,7 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
     }
   };
 
-  const openVisitModal = (rec: ConsignmentRecord) => {
+  const openVisitModal = (rec: ConsignmentRecord, autoFillPayRemaining = false) => {
     const initialRows: Record<string, VisitDraftRow> = {};
     rec.items.forEach((it) => {
       initialRows[it.id] = { soldDelta: 0, returnedDelta: 0 };
@@ -439,28 +602,46 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
     setVisitRows(initialRows);
     setVisitSalesName(rec.salesName || operatorName);
     setVisitCommissionPct(rec.commissionPercent || 0);
-    setVisitPaymentReceived(0);
+    setVisitPaymentReceived(autoFillPayRemaining ? Math.max(0, rec.remainingPayment) : 0);
     setVisitPaymentMethod('cash');
-    setVisitNote('');
+    setVisitNote(autoFillPayRemaining && rec.totalRemainingQty === 0 ? 'Pelunasan konsinyasi' : '');
     setVisitError(null);
   };
 
-  const applyQuickReturnAllRemaining = () => {
+  const applyQuickReturnAllRemaining = (autoFillPayment = false) => {
     if (!visitTarget) return;
     const next: Record<string, VisitDraftRow> = {};
     visitTarget.items.forEach((it) => {
       next[it.id] = { soldDelta: 0, returnedDelta: it.qtyRemaining };
     });
     setVisitRows(next);
+    if (autoFillPayment) {
+      const pct = Math.max(0, Math.min(100, Number(visitCommissionPct) || 0));
+      const net = Math.max(
+        0,
+        visitTarget.grossSoldAmount - Math.round((visitTarget.grossSoldAmount * pct) / 100)
+      );
+      setVisitPaymentReceived(Math.max(0, net - visitTarget.amountPaid));
+      if (!visitNote.trim()) setVisitNote('Tarik sisa ke stok & pelunasan konsinyasi');
+    }
   };
 
-  const applyQuickSoldAllRemaining = () => {
+  const applyQuickSoldAllRemaining = (autoFillPayment = false) => {
     if (!visitTarget) return;
     const next: Record<string, VisitDraftRow> = {};
+    let addedGross = 0;
     visitTarget.items.forEach((it) => {
       next[it.id] = { soldDelta: it.qtyRemaining, returnedDelta: 0 };
+      addedGross += Math.round(it.qtyRemaining * it.unitPrice);
     });
     setVisitRows(next);
+    if (autoFillPayment) {
+      const projectedGross = visitTarget.grossSoldAmount + addedGross;
+      const pct = Math.max(0, Math.min(100, Number(visitCommissionPct) || 0));
+      const net = Math.max(0, projectedGross - Math.round((projectedGross * pct) / 100));
+      setVisitPaymentReceived(Math.max(0, net - visitTarget.amountPaid));
+      if (!visitNote.trim()) setVisitNote('Semua terjual & pelunasan konsinyasi');
+    }
   };
 
   const handleSaveVisit = async (printSettlementPdf: boolean) => {
@@ -596,7 +777,7 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
         {canManage && (
           <button
             type="button"
-            onClick={openCreateModal}
+            onClick={() => openCreateModal()}
             className="inline-flex items-center gap-2 rounded-xl bg-brand-700 hover:bg-brand-800 px-4 py-2 text-xs font-semibold text-white whitespace-nowrap cursor-pointer self-start sm:self-auto"
           >
             <Plus className="h-4 w-4" />
@@ -667,32 +848,48 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
         </div>
       </div>
 
-      {/* Filters */}
+      {/* View Switcher & Filters */}
       <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-4 space-y-3">
-        <div className="flex flex-col md:flex-row gap-3">
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Cari nama toko mitra, nama sales, nomor nota, atau nama barang..."
-              className="w-full pl-9 pr-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-xl focus:outline-none focus:border-brand-600"
-            />
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          {/* Mode Tampilan: Per Mitra / Per Sales / Semua Nota */}
+          <div className="inline-flex items-center gap-1 p-1 bg-zinc-100 dark:bg-zinc-800/80 rounded-xl self-start">
+            <button
+              type="button"
+              onClick={() => setViewMode('partner')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                viewMode === 'partner'
+                  ? 'bg-white dark:bg-[#121620] text-zinc-900 dark:text-zinc-100 shadow-xs'
+                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+              }`}
+            >
+              <Store className="w-3.5 h-3.5 text-brand-700 dark:text-brand-400" />
+              Per Toko Mitra ({partnerGroups.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('sales')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                viewMode === 'sales'
+                  ? 'bg-white dark:bg-[#121620] text-zinc-900 dark:text-zinc-100 shadow-xs'
+                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+              }`}
+            >
+              <Truck className="w-3.5 h-3.5 text-brand-700 dark:text-brand-400" />
+              Per Sales ({salesGroups.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('list')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                viewMode === 'list'
+                  ? 'bg-white dark:bg-[#121620] text-zinc-900 dark:text-zinc-100 shadow-xs'
+                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5 text-brand-700 dark:text-brand-400" />
+              Semua Nota ({filteredConsignments.length})
+            </button>
           </div>
-
-          <select
-            value={salesFilter}
-            onChange={(e) => setSalesFilter(e.target.value)}
-            className="px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-xl focus:outline-none focus:border-brand-600"
-          >
-            <option value="all">Semua Sales Pengantar</option>
-            {uniqueSalesNames.map((s) => (
-              <option key={s} value={s}>
-                Sales: {s}
-              </option>
-            ))}
-          </select>
 
           <div className="flex flex-wrap items-center gap-1.5">
             {(['all', 'active', 'partial', 'settled', 'voided'] as const).map((st) => (
@@ -712,7 +909,46 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
           </div>
         </div>
 
-        {canDelete && (
+        <div className="flex flex-col md:flex-row gap-2.5 pt-2 border-t border-zinc-100 dark:border-zinc-800/70">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cari nama toko mitra, nama sales, nomor nota, atau nama barang..."
+              className="w-full pl-9 pr-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-xl focus:outline-none focus:border-brand-600"
+            />
+          </div>
+
+          <select
+            value={partnerFilter}
+            onChange={(e) => setPartnerFilter(e.target.value)}
+            className="px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-xl focus:outline-none focus:border-brand-600"
+          >
+            <option value="all">Semua Toko Mitra ({uniquePartnerNames.length})</option>
+            {uniquePartnerNames.map((pName) => (
+              <option key={pName} value={pName}>
+                Mitra: {pName}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={salesFilter}
+            onChange={(e) => setSalesFilter(e.target.value)}
+            className="px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-xl focus:outline-none focus:border-brand-600"
+          >
+            <option value="all">Semua Sales Pengantar ({uniqueSalesNames.length})</option>
+            {uniqueSalesNames.map((s) => (
+              <option key={s} value={s}>
+                Sales: {s}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {canDelete && viewMode === 'list' && (
           <BulkSelectionBar
             selectedCount={selectedIds.length}
             totalSelectableCount={filteredConsignments.length}
@@ -726,202 +962,663 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
         )}
       </div>
 
-      {/* Consignment Table */}
-      <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="bg-zinc-50/90 dark:bg-zinc-900/70 border-b border-zinc-200/90 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400">
-                {canDelete && (
-                  <th className="py-3 px-3 w-9 text-center">
-                    <input
-                      type="checkbox"
-                      checked={allOnPageSelected}
-                      ref={(el) => {
-                        if (el) el.indeterminate = someOnPageSelected;
-                      }}
-                      onChange={toggleSelectPage}
-                      className="h-4 w-4 rounded border-zinc-300 text-brand-700 cursor-pointer"
-                    />
-                  </th>
-                )}
-                <th className="py-3 px-3">Nota &amp; Tanggal</th>
-                <th className="py-3 px-3">Toko Mitra &amp; Sales</th>
-                <th className="py-3 px-3 text-center">Titip / Laku / Kembali / Sisa</th>
-                <th className="py-3 px-3 text-right">Hak Setoran &amp; Sisa Bayar</th>
-                <th className="py-3 px-3 text-center">Status</th>
-                <th className="py-3 px-3 text-right">Aksi</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-              {paginatedRows.length === 0 ? (
-                <tr>
-                  <td colSpan={canDelete ? 7 : 6} className="py-12 px-4 text-center text-zinc-500">
-                    <Store className="w-8 h-8 mx-auto mb-2 text-zinc-300 dark:text-zinc-700" />
-                    <p className="font-medium text-zinc-700 dark:text-zinc-300">
-                      Belum ada data konsinyasi / titip jual.
-                    </p>
-                    <p className="text-xs mt-1">
-                      Klik &ldquo;Titip Barang Baru (Drop Sales)&rdquo; untuk mencatat barang titipan yang diantar sales ke toko kecil.
-                    </p>
-                  </td>
-                </tr>
-              ) : (
-                paginatedRows.map((rec) => (
-                  <tr
-                    key={rec.id}
-                    className={`hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40 ${
-                      selectedSet.has(rec.id) ? 'bg-brand-50/40 dark:bg-brand-950/20' : ''
-                    }`}
-                  >
-                    {canDelete && (
-                      <td className="py-3 px-3 text-center">
-                        <input
-                          type="checkbox"
-                          checked={selectedSet.has(rec.id)}
-                          onChange={() => toggleSelectOne(rec.id)}
-                          className="h-4 w-4 rounded border-zinc-300 text-brand-700 cursor-pointer"
-                        />
-                      </td>
-                    )}
-                    <td className="py-3 px-3 align-top">
-                      <div className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
-                        {rec.consignmentNumber}
+      {/* VIEW 1: PER TOKO MITRA */}
+      {viewMode === 'partner' && (
+        <div className="space-y-3">
+          {partnerGroups.length === 0 ? (
+            <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl py-12 px-4 text-center text-zinc-500">
+              <Store className="w-8 h-8 mx-auto mb-2 text-zinc-300 dark:text-zinc-700" />
+              <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                Belum ada transaksi konsinyasi toko mitra.
+              </p>
+              <p className="text-xs mt-1">
+                Klik &ldquo;Titip Barang Baru (Drop Sales)&rdquo; untuk mulai mencatat titipan barang ke toko kecil.
+              </p>
+            </div>
+          ) : (
+            partnerGroups.map((grp) => {
+              const isOpen =
+                expandedGroups[`partner:${grp.key}`] ?? (partnerGroups.length <= 3 || partnerFilter !== 'all');
+              const salesLabel = Array.from(grp.salesList).join(', ') || '-';
+              return (
+                <div
+                  key={grp.key}
+                  className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl overflow-hidden"
+                >
+                  <div className="px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-zinc-50/60 dark:bg-zinc-900/40">
+                    <button
+                      type="button"
+                      onClick={() => toggleGroupExpand(`partner:${grp.key}`)}
+                      className="flex items-start gap-3 text-left flex-1 min-w-0 cursor-pointer"
+                    >
+                      <div className="mt-0.5 text-zinc-400">
+                        {isOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
                       </div>
-                      <div className="text-[11px] text-zinc-500 mt-0.5 font-mono">
-                        Titip: {formatDateShort(rec.consignmentDate)}
-                        {rec.dueDate ? ` · Cek: ${formatDateShort(rec.dueDate)}` : ''}
-                      </div>
-                      <div className="text-[11px] text-zinc-400 mt-0.5">
-                        {rec.branchName} · {rec.items.length} jenis barang
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 align-top">
-                      <div className="font-semibold text-zinc-900 dark:text-zinc-100">
-                        {rec.partnerStoreName}
-                      </div>
-                      <div className="text-[11px] text-brand-700 dark:text-brand-400 font-medium mt-0.5 flex items-center gap-1">
-                        <Truck className="w-3 h-3 shrink-0" />
-                        <span>Sales: {rec.salesName}</span>
-                      </div>
-                      {(rec.partnerAddress || rec.partnerPhone) && (
-                        <div className="text-[11px] text-zinc-500 mt-0.5 truncate max-w-[220px]">
-                          {[rec.partnerPhone, rec.partnerAddress].filter(Boolean).join(' · ')}
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Store className="w-4 h-4 text-brand-700 dark:text-brand-400 shrink-0" />
+                          <span className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+                            {grp.partnerName}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-[11px] font-mono text-zinc-600 dark:text-zinc-300">
+                            {grp.records.length} nota
+                          </span>
+                          {grp.activeCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800 text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                              {grp.activeCount} berjalan
+                            </span>
+                          )}
+                          {grp.settledCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              {grp.settledCount} selesai/lunas
+                            </span>
+                          )}
                         </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-3 align-top">
-                      <div className="flex items-center justify-center gap-1.5 font-mono tabular-nums text-[11px]">
+                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 flex flex-wrap items-center gap-x-2">
+                          <span className="text-brand-700 dark:text-brand-400 font-medium">
+                            Sales: {salesLabel}
+                          </span>
+                          {grp.phone && <span>· {grp.phone}</span>}
+                          {grp.address && <span>· {grp.address}</span>}
+                        </div>
+                      </div>
+                    </button>
+
+                    <div className="flex flex-wrap items-center gap-3 lg:gap-4 shrink-0">
+                      <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">
                         <span className="px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
-                          Titip {formatNumber(rec.totalConsignedQty)}
+                          Titip {formatNumber(grp.totalConsignedQty)}
                         </span>
                         <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300">
-                          Laku {formatNumber(rec.totalSoldQty)}
+                          Laku {formatNumber(grp.totalSoldQty)}
                         </span>
                         <span className="px-2 py-0.5 rounded bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300">
-                          Retur {formatNumber(rec.totalReturnedQty)}
+                          Retur {formatNumber(grp.totalReturnedQty)}
                         </span>
                         <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 font-semibold">
-                          Sisa {formatNumber(rec.totalRemainingQty)}
+                          Sisa {formatNumber(grp.totalRemainingQty)}
                         </span>
                       </div>
-                      <div className="text-[11px] text-zinc-400 text-center mt-1 font-mono tabular-nums">
-                        Nilai titip awal: {formatRupiah(rec.totalConsignedValue)}
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 align-top text-right font-mono tabular-nums">
-                      <div className="font-semibold text-zinc-900 dark:text-zinc-100">
-                        {formatRupiah(rec.netReceivableAmount)}
-                      </div>
-                      <div className="text-[11px] text-emerald-600 dark:text-emerald-400 mt-0.5">
-                        Disetor: {formatRupiah(rec.amountPaid)}
-                      </div>
-                      {rec.remainingPayment > 0 && (
-                        <div className="text-[11px] text-amber-700 dark:text-amber-400 font-semibold mt-0.5">
-                          Kurang: {formatRupiah(rec.remainingPayment)}
+
+                      <div className="text-right font-mono tabular-nums text-xs">
+                        <div className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                          Setor: {formatRupiah(grp.totalPaid)}
                         </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-3 align-top text-center">
-                      <span
-                        className={`inline-flex items-center px-2.5 py-0.5 rounded-md border text-[11px] font-semibold ${statusBadgeClass(
-                          rec.status
-                        )}`}
-                      >
-                        {CONSIGNMENT_STATUS_LABELS[rec.status]}
-                      </span>
-                      {rec.visitLogs.length > 0 && (
-                        <div className="text-[10px] text-zinc-400 mt-1">
-                          {rec.visitLogs.length}× kunjungan sales
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-3 align-top text-right">
-                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                        {canManage && rec.status !== 'voided' && (
-                          <button
-                            type="button"
-                            onClick={() => openVisitModal(rec)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-brand-700 hover:bg-brand-800 text-white text-[11px] font-semibold cursor-pointer"
-                            title="Catat barang laku, retur kembali masuk stok, dan setoran sales"
-                          >
-                            <ClipboardCheck className="w-3.5 h-3.5" />
-                            <span>Cek / Retur</span>
-                          </button>
+                        {grp.totalRemainingPayment > 0 && (
+                          <div className="text-[11px] text-amber-700 dark:text-amber-400 font-semibold">
+                            Kurang: {formatRupiah(grp.totalRemainingPayment)}
+                          </div>
                         )}
+                      </div>
+
+                      {canManage && (
                         <button
                           type="button"
-                          onClick={() => exportConsignmentPdf(store, rec, 'delivery')}
-                          className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                          title="Cetak Surat Titip Barang (PDF)"
+                          onClick={() =>
+                            openCreateModal({
+                              partnerName: grp.partnerName,
+                              partnerPhone: grp.phone,
+                              partnerAddress: grp.address,
+                              salesName: Array.from(grp.salesList)[0] || '',
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-brand-200 dark:border-brand-800 bg-brand-50/70 dark:bg-brand-950/30 text-brand-800 dark:text-brand-200 text-xs font-semibold hover:bg-brand-100 dark:hover:bg-brand-900/40 cursor-pointer"
                         >
-                          <Printer className="w-3.5 h-3.5" />
+                          <Plus className="w-3.5 h-3.5" />
+                          Titip Lagi
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => exportConsignmentPdf(store, rec, 'settlement')}
-                          className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                          title="Cetak Rekap Laku, Retur & Setoran (PDF)"
-                        >
-                          <FileText className="w-3.5 h-3.5" />
-                        </button>
-                        {canDelete && rec.status !== 'voided' && rec.totalRemainingQty > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmVoidRecord(rec)}
-                            className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
-                            title="Batalkan nota & kembalikan sisa barang ke stok"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        {canDelete && (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteRecord(rec)}
-                            className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
-                            title="Hapus nota konsinyasi"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {isOpen && (
+                    <div className="overflow-x-auto border-t border-zinc-200/80 dark:border-zinc-800">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-zinc-50 dark:bg-zinc-900/60 border-b border-zinc-200/80 dark:border-zinc-800 text-[11px] text-zinc-500 dark:text-zinc-400">
+                            <th className="py-2.5 px-4">Nota &amp; Tanggal</th>
+                            <th className="py-2.5 px-3">Sales &amp; Barang</th>
+                            <th className="py-2.5 px-3 text-center">Titip / Laku / Retur / Sisa</th>
+                            <th className="py-2.5 px-3 text-right">Setoran &amp; Kurang</th>
+                            <th className="py-2.5 px-3 text-center">Status</th>
+                            <th className="py-2.5 px-4 text-right">Aksi</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                          {grp.records.map((rec) => (
+                            <tr key={rec.id} className="hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40">
+                              <td className="py-2.5 px-4 align-top">
+                                <div className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+                                  {rec.consignmentNumber}
+                                </div>
+                                <div className="text-[11px] text-zinc-500 font-mono mt-0.5">
+                                  {formatDateShort(rec.consignmentDate)}
+                                  {rec.dueDate ? ` · Cek: ${formatDateShort(rec.dueDate)}` : ''}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 align-top">
+                                <div className="font-medium text-brand-700 dark:text-brand-400">
+                                  Sales: {rec.salesName}
+                                </div>
+                                <div className="text-[11px] text-zinc-500 mt-0.5 truncate max-w-[260px]">
+                                  {rec.items.map((it) => `${it.name} (${it.qtyConsigned})`).join(', ')}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 align-top text-center font-mono tabular-nums text-[11px]">
+                                {formatNumber(rec.totalConsignedQty)} /{' '}
+                                <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                                  {formatNumber(rec.totalSoldQty)}
+                                </span>{' '}
+                                /{' '}
+                                <span className="text-sky-700 dark:text-sky-400">
+                                  {formatNumber(rec.totalReturnedQty)}
+                                </span>{' '}
+                                /{' '}
+                                <span className="text-amber-700 dark:text-amber-400 font-bold">
+                                  {formatNumber(rec.totalRemainingQty)}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 align-top text-right font-mono tabular-nums">
+                                <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                                  {formatRupiah(rec.netReceivableAmount)}
+                                </div>
+                                <div className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                                  Disetor: {formatRupiah(rec.amountPaid)}
+                                </div>
+                                {rec.remainingPayment > 0 && (
+                                  <div className="text-[11px] text-amber-700 dark:text-amber-400 font-semibold">
+                                    Kurang: {formatRupiah(rec.remainingPayment)}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 align-top text-center">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${statusBadgeClass(
+                                    rec.status
+                                  )}`}
+                                >
+                                  {CONSIGNMENT_STATUS_LABELS[rec.status]}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 align-top text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1">
+                                  {canManage && rec.status !== 'voided' && rec.status !== 'settled' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openVisitModal(rec, true)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold cursor-pointer"
+                                      title="Lunasi & selesaikan nota konsinyasi ini"
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      Selesai / Lunas
+                                    </button>
+                                  )}
+                                  {canManage && rec.status !== 'voided' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openVisitModal(rec, false)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-brand-700 hover:bg-brand-800 text-white text-[11px] font-semibold cursor-pointer"
+                                    >
+                                      <ClipboardCheck className="w-3.5 h-3.5" />
+                                      Cek / Retur
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => exportConsignmentPdf(store, rec, 'delivery')}
+                                    className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                    title="Cetak Surat Titip (PDF)"
+                                  >
+                                    <Printer className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => exportConsignmentPdf(store, rec, 'settlement')}
+                                    className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                    title="Cetak Rekap Setoran (PDF)"
+                                  >
+                                    <FileText className="w-3.5 h-3.5" />
+                                  </button>
+                                  {canDelete && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteRecord(rec)}
+                                      className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-400 hover:text-rose-600 cursor-pointer"
+                                      title="Hapus nota"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* VIEW 2: PER SALES PENGANTAR */}
+      {viewMode === 'sales' && (
+        <div className="space-y-3">
+          {salesGroups.length === 0 ? (
+            <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl py-12 px-4 text-center text-zinc-500">
+              <Truck className="w-8 h-8 mx-auto mb-2 text-zinc-300 dark:text-zinc-700" />
+              <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                Belum ada data titipan sales.
+              </p>
+            </div>
+          ) : (
+            salesGroups.map((grp) => {
+              const isOpen =
+                expandedGroups[`sales:${grp.key}`] ?? (salesGroups.length <= 3 || salesFilter !== 'all');
+              return (
+                <div
+                  key={grp.key}
+                  className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl overflow-hidden"
+                >
+                  <div className="px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-zinc-50/60 dark:bg-zinc-900/40">
+                    <button
+                      type="button"
+                      onClick={() => toggleGroupExpand(`sales:${grp.key}`)}
+                      className="flex items-start gap-3 text-left flex-1 min-w-0 cursor-pointer"
+                    >
+                      <div className="mt-0.5 text-zinc-400">
+                        {isOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Truck className="w-4 h-4 text-brand-700 dark:text-brand-400 shrink-0" />
+                          <span className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+                            Sales: {grp.salesName}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-[11px] font-mono text-zinc-600 dark:text-zinc-300">
+                            {grp.partnerNames.size} toko mitra · {grp.records.length} nota
+                          </span>
+                          {grp.activeCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800 text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                              {grp.activeCount} berjalan
+                            </span>
+                          )}
+                          {grp.settledCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              {grp.settledCount} selesai/lunas
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 truncate max-w-2xl">
+                          Mitra: {Array.from(grp.partnerNames).join(', ') || '-'}
+                        </div>
+                      </div>
+                    </button>
+
+                    <div className="flex flex-wrap items-center gap-3 lg:gap-4 shrink-0">
+                      <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">
+                        <span className="px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
+                          Titip {formatNumber(grp.totalConsignedQty)}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300">
+                          Laku {formatNumber(grp.totalSoldQty)}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 font-semibold">
+                          Sisa {formatNumber(grp.totalRemainingQty)}
+                        </span>
+                      </div>
+
+                      <div className="text-right font-mono tabular-nums text-xs">
+                        <div className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                          Setor: {formatRupiah(grp.totalPaid)}
+                        </div>
+                        {grp.totalRemainingPayment > 0 && (
+                          <div className="text-[11px] text-amber-700 dark:text-amber-400 font-semibold">
+                            Kurang: {formatRupiah(grp.totalRemainingPayment)}
+                          </div>
                         )}
                       </div>
+
+                      {canManage && (
+                        <button
+                          type="button"
+                          onClick={() => openCreateModal({ salesName: grp.salesName })}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-brand-200 dark:border-brand-800 bg-brand-50/70 dark:bg-brand-950/30 text-brand-800 dark:text-brand-200 text-xs font-semibold hover:bg-brand-100 dark:hover:bg-brand-900/40 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          Drop Baru
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {isOpen && (
+                    <div className="overflow-x-auto border-t border-zinc-200/80 dark:border-zinc-800">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-zinc-50 dark:bg-zinc-900/60 border-b border-zinc-200/80 dark:border-zinc-800 text-[11px] text-zinc-500 dark:text-zinc-400">
+                            <th className="py-2.5 px-4">Toko Mitra</th>
+                            <th className="py-2.5 px-3">Nota &amp; Tanggal</th>
+                            <th className="py-2.5 px-3 text-center">Titip / Laku / Retur / Sisa</th>
+                            <th className="py-2.5 px-3 text-right">Setoran &amp; Kurang</th>
+                            <th className="py-2.5 px-3 text-center">Status</th>
+                            <th className="py-2.5 px-4 text-right">Aksi</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                          {grp.records.map((rec) => (
+                            <tr key={rec.id} className="hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40">
+                              <td className="py-2.5 px-4 align-top">
+                                <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                                  {rec.partnerStoreName}
+                                </div>
+                                {rec.partnerAddress && (
+                                  <div className="text-[11px] text-zinc-500 truncate max-w-[220px]">
+                                    {rec.partnerAddress}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 align-top">
+                                <div className="font-mono font-semibold text-zinc-800 dark:text-zinc-200">
+                                  {rec.consignmentNumber}
+                                </div>
+                                <div className="text-[11px] text-zinc-500 font-mono">
+                                  {formatDateShort(rec.consignmentDate)} · {rec.items.length} item
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 align-top text-center font-mono tabular-nums text-[11px]">
+                                {formatNumber(rec.totalConsignedQty)} /{' '}
+                                <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                                  {formatNumber(rec.totalSoldQty)}
+                                </span>{' '}
+                                /{' '}
+                                <span className="text-sky-700 dark:text-sky-400">
+                                  {formatNumber(rec.totalReturnedQty)}
+                                </span>{' '}
+                                /{' '}
+                                <span className="text-amber-700 dark:text-amber-400 font-bold">
+                                  {formatNumber(rec.totalRemainingQty)}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 align-top text-right font-mono tabular-nums">
+                                <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                                  {formatRupiah(rec.netReceivableAmount)}
+                                </div>
+                                <div className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                                  Disetor: {formatRupiah(rec.amountPaid)}
+                                </div>
+                                {rec.remainingPayment > 0 && (
+                                  <div className="text-[11px] text-amber-700 dark:text-amber-400 font-semibold">
+                                    Kurang: {formatRupiah(rec.remainingPayment)}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 align-top text-center">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${statusBadgeClass(
+                                    rec.status
+                                  )}`}
+                                >
+                                  {CONSIGNMENT_STATUS_LABELS[rec.status]}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 align-top text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1">
+                                  {canManage && rec.status !== 'voided' && rec.status !== 'settled' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openVisitModal(rec, true)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold cursor-pointer"
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      Selesai / Lunas
+                                    </button>
+                                  )}
+                                  {canManage && rec.status !== 'voided' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openVisitModal(rec, false)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-brand-700 hover:bg-brand-800 text-white text-[11px] font-semibold cursor-pointer"
+                                    >
+                                      <ClipboardCheck className="w-3.5 h-3.5" />
+                                      Cek / Retur
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => exportConsignmentPdf(store, rec, 'settlement')}
+                                    className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                    title="Cetak Rekap PDF"
+                                  >
+                                    <FileText className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* VIEW 3: FLAT TABLE SEMUA NOTA */}
+      {viewMode === 'list' && (
+        <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-zinc-50/90 dark:bg-zinc-900/70 border-b border-zinc-200/90 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400">
+                  {canDelete && (
+                    <th className="py-3 px-3 w-9 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allOnPageSelected}
+                        ref={(el) => {
+                          if (el) el.indeterminate = someOnPageSelected;
+                        }}
+                        onChange={toggleSelectPage}
+                        className="h-4 w-4 rounded border-zinc-300 text-brand-700 cursor-pointer"
+                      />
+                    </th>
+                  )}
+                  <th className="py-3 px-3">Nota &amp; Tanggal</th>
+                  <th className="py-3 px-3">Toko Mitra &amp; Sales</th>
+                  <th className="py-3 px-3 text-center">Titip / Laku / Kembali / Sisa</th>
+                  <th className="py-3 px-3 text-right">Hak Setoran &amp; Sisa Bayar</th>
+                  <th className="py-3 px-3 text-center">Status</th>
+                  <th className="py-3 px-3 text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                {paginatedRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={canDelete ? 7 : 6} className="py-12 px-4 text-center text-zinc-500">
+                      <Store className="w-8 h-8 mx-auto mb-2 text-zinc-300 dark:text-zinc-700" />
+                      <p className="font-medium text-zinc-700 dark:text-zinc-300">
+                        Belum ada data konsinyasi / titip jual.
+                      </p>
+                      <p className="text-xs mt-1">
+                        Klik &ldquo;Titip Barang Baru (Drop Sales)&rdquo; untuk mencatat barang titipan yang diantar sales ke toko kecil.
+                      </p>
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+                ) : (
+                  paginatedRows.map((rec) => (
+                    <tr
+                      key={rec.id}
+                      className={`hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40 ${
+                        selectedSet.has(rec.id) ? 'bg-brand-50/40 dark:bg-brand-950/20' : ''
+                      }`}
+                    >
+                      {canDelete && (
+                        <td className="py-3 px-3 text-center">
+                          <input
+                            type="checkbox"
+                            checked={selectedSet.has(rec.id)}
+                            onChange={() => toggleSelectOne(rec.id)}
+                            className="h-4 w-4 rounded border-zinc-300 text-brand-700 cursor-pointer"
+                          />
+                        </td>
+                      )}
+                      <td className="py-3 px-3 align-top">
+                        <div className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+                          {rec.consignmentNumber}
+                        </div>
+                        <div className="text-[11px] text-zinc-500 mt-0.5 font-mono">
+                          Titip: {formatDateShort(rec.consignmentDate)}
+                          {rec.dueDate ? ` · Cek: ${formatDateShort(rec.dueDate)}` : ''}
+                        </div>
+                        <div className="text-[11px] text-zinc-400 mt-0.5">
+                          {rec.branchName} · {rec.items.length} jenis barang
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 align-top">
+                        <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                          {rec.partnerStoreName}
+                        </div>
+                        <div className="text-[11px] text-brand-700 dark:text-brand-400 font-medium mt-0.5 flex items-center gap-1">
+                          <Truck className="w-3 h-3 shrink-0" />
+                          <span>Sales: {rec.salesName}</span>
+                        </div>
+                        {(rec.partnerAddress || rec.partnerPhone) && (
+                          <div className="text-[11px] text-zinc-500 mt-0.5 truncate max-w-[220px]">
+                            {[rec.partnerPhone, rec.partnerAddress].filter(Boolean).join(' · ')}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 align-top">
+                        <div className="flex items-center justify-center gap-1.5 font-mono tabular-nums text-[11px]">
+                          <span className="px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
+                            Titip {formatNumber(rec.totalConsignedQty)}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300">
+                            Laku {formatNumber(rec.totalSoldQty)}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300">
+                            Retur {formatNumber(rec.totalReturnedQty)}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 font-semibold">
+                            Sisa {formatNumber(rec.totalRemainingQty)}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-zinc-400 text-center mt-1 font-mono tabular-nums">
+                          Nilai titip awal: {formatRupiah(rec.totalConsignedValue)}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 align-top text-right font-mono tabular-nums">
+                        <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                          {formatRupiah(rec.netReceivableAmount)}
+                        </div>
+                        <div className="text-[11px] text-emerald-600 dark:text-emerald-400 mt-0.5">
+                          Disetor: {formatRupiah(rec.amountPaid)}
+                        </div>
+                        {rec.remainingPayment > 0 && (
+                          <div className="text-[11px] text-amber-700 dark:text-amber-400 font-semibold mt-0.5">
+                            Kurang: {formatRupiah(rec.remainingPayment)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 align-top text-center">
+                        <span
+                          className={`inline-flex items-center px-2.5 py-0.5 rounded-md border text-[11px] font-semibold ${statusBadgeClass(
+                            rec.status
+                          )}`}
+                        >
+                          {CONSIGNMENT_STATUS_LABELS[rec.status]}
+                        </span>
+                        {rec.visitLogs.length > 0 && (
+                          <div className="text-[10px] text-zinc-400 mt-1">
+                            {rec.visitLogs.length}× kunjungan sales
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 align-top text-right">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          {canManage && rec.status !== 'voided' && rec.status !== 'settled' && (
+                            <button
+                              type="button"
+                              onClick={() => openVisitModal(rec, true)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold cursor-pointer"
+                              title="Lunasi & selesaikan nota konsinyasi ini"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Selesai / Lunas</span>
+                            </button>
+                          )}
+                          {canManage && rec.status !== 'voided' && (
+                            <button
+                              type="button"
+                              onClick={() => openVisitModal(rec, false)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-brand-700 hover:bg-brand-800 text-white text-[11px] font-semibold cursor-pointer"
+                              title="Catat barang laku, retur kembali masuk stok, dan setoran sales"
+                            >
+                              <ClipboardCheck className="w-3.5 h-3.5" />
+                              <span>Cek / Retur</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => exportConsignmentPdf(store, rec, 'delivery')}
+                            className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                            title="Cetak Surat Titip Barang (PDF)"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => exportConsignmentPdf(store, rec, 'settlement')}
+                            className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                            title="Cetak Rekap Laku, Retur & Setoran (PDF)"
+                          >
+                            <FileText className="w-3.5 h-3.5" />
+                          </button>
+                          {canDelete && rec.status !== 'voided' && rec.totalRemainingQty > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmVoidRecord(rec)}
+                              className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
+                              title="Batalkan nota & kembalikan sisa barang ke stok"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {canDelete && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteRecord(rec)}
+                              className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                              title="Hapus nota konsinyasi"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
 
-        <TablePagination
-          currentPage={safePage}
-          totalItems={filteredConsignments.length}
-          pageSize={DEFAULT_PAGE_SIZE}
-          onPageChange={setCurrentPage}
-          itemLabel="nota konsinyasi"
-        />
-      </div>
+          <TablePagination
+            currentPage={safePage}
+            totalItems={filteredConsignments.length}
+            pageSize={DEFAULT_PAGE_SIZE}
+            onPageChange={setCurrentPage}
+            itemLabel="nota konsinyasi"
+          />
+        </div>
+      )}
 
       {/* MODAL 1: BUAT TITIPAN BARANG BARU (DROP SALES) */}
       {createOpen && (
@@ -1398,17 +2095,17 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={applyQuickReturnAllRemaining}
+                      onClick={() => applyQuickReturnAllRemaining(true)}
                       className="px-2.5 py-1.5 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30 text-sky-700 dark:text-sky-300 text-xs font-semibold hover:bg-sky-100 dark:hover:bg-sky-900/40 cursor-pointer"
                     >
-                      Tarik Semua Sisa ke Stok
+                      Tarik Semua Sisa ke Stok &amp; Lunasi
                     </button>
                     <button
                       type="button"
-                      onClick={applyQuickSoldAllRemaining}
+                      onClick={() => applyQuickSoldAllRemaining(true)}
                       className="px-2.5 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/40 cursor-pointer"
                     >
-                      Laku Semua Sisa
+                      Laku Semua Sisa &amp; Bayar Lunas
                     </button>
                   </div>
                 )}
@@ -1652,6 +2349,20 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                   <div className="flex justify-between text-[11px] text-zinc-500 pt-1">
                     <span>Sisa Barang di Toko Mitra</span>
                     <span>{formatNumber(visitPreview.projectedRemainingGoods)} item</span>
+                  </div>
+                  <div
+                    className={`mt-2 rounded-lg px-2.5 py-1.5 text-[11px] font-sans font-semibold flex items-center gap-1.5 ${
+                      visitPreview.projectedRemainingGoods === 0 &&
+                      visitPreview.projectedRemainingPay === 0
+                        ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                        : 'bg-zinc-100 dark:bg-zinc-800/80 text-zinc-600 dark:text-zinc-300'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    {visitPreview.projectedRemainingGoods === 0 &&
+                    visitPreview.projectedRemainingPay === 0
+                      ? 'Status otomatis berubah menjadi: SELESAI / LUNAS'
+                      : 'Nota akan selesai/lunas otomatis setelah sisa barang 0 & sisa tagihan Rp 0'}
                   </div>
                 </div>
               </div>

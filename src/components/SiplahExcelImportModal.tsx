@@ -63,6 +63,7 @@ interface SiplahExcelImportModalProps {
   members: Member[];
   existingOrders: SiplahOrderRecord[];
   defaultPic: string;
+  knownSiplahAccounts?: string[];
   defaultMarketing: string;
   defaultAccounting: string;
   marketplaces: SiplahMarketplace[];
@@ -99,6 +100,7 @@ export const SiplahExcelImportModal: React.FC<SiplahExcelImportModalProps> = ({
   members,
   existingOrders,
   defaultPic,
+  knownSiplahAccounts = [],
   defaultMarketing,
   defaultAccounting,
   marketplaces,
@@ -616,14 +618,20 @@ export const SiplahExcelImportModal: React.FC<SiplahExcelImportModalProps> = ({
 
             <label className="space-y-1">
               <span className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400">
-                PIC Default
+                Akun SIPLah Penyedia Default
               </span>
               <input
+                list="siplah-excel-known-accounts"
                 value={globalPic}
                 onChange={(e) => applyGlobalPicToAll(e.target.value)}
-                placeholder="Nama PIC / Marketing"
+                placeholder="Mis. CV DANUR / RIZKI"
                 className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 rounded-lg focus:outline-none focus:border-brand-600"
               />
+              <datalist id="siplah-excel-known-accounts">
+                {knownSiplahAccounts.map((acc) => (
+                  <option key={acc} value={acc} />
+                ))}
+              </datalist>
             </label>
           </div>
 
@@ -760,6 +768,21 @@ export const SiplahExcelImportModal: React.FC<SiplahExcelImportModalProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-400">
+                        <span>Akun:</span>
+                        <input
+                          list="siplah-excel-known-accounts"
+                          value={draft.picName}
+                          onChange={(e) => {
+                            const val = e.target.value.toUpperCase();
+                            setDrafts((prev) =>
+                              prev.map((d) => (d.key === draft.key ? { ...d, picName: val } : d))
+                            );
+                          }}
+                          placeholder="Akun SIPLah"
+                          className="w-28 px-2 py-1 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 rounded-md focus:outline-none focus:border-brand-600"
+                        />
+                      </label>
                       <label className="inline-flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-400">
                         <span>Jasa %:</span>
                         <input
