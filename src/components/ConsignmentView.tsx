@@ -43,6 +43,7 @@ import {
   DEFAULT_PAGE_SIZE,
   TablePagination,
 } from './TablePagination';
+import { SearchableSelect } from './SearchableSelect';
 
 interface ConsignmentViewProps {
   store: StoreConfig;
@@ -728,6 +729,23 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
     );
   };
 
+  const toggleSelectIds = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const allSelected = ids.every((id) => selectedSet.has(id));
+    if (allSelected) {
+      const removeSet = new Set(ids);
+      setSelectedIds((prev) => prev.filter((id) => !removeSet.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...ids])));
+    }
+  };
+
+  const allFilteredSelected =
+    filteredConsignments.length > 0 &&
+    filteredConsignments.every((r) => selectedSet.has(r.id));
+  const someFilteredSelected =
+    !allFilteredSelected && filteredConsignments.some((r) => selectedSet.has(r.id));
+
   const toggleSelectPage = () => {
     const pageIds = paginatedRows.map((r) => r.id);
     if (allOnPageSelected) {
@@ -921,44 +939,72 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
             />
           </div>
 
-          <select
+          <SearchableSelect
             value={partnerFilter}
-            onChange={(e) => setPartnerFilter(e.target.value)}
-            className="px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-xl focus:outline-none focus:border-brand-600"
-          >
-            <option value="all">Semua Toko Mitra ({uniquePartnerNames.length})</option>
-            {uniquePartnerNames.map((pName) => (
-              <option key={pName} value={pName}>
-                Mitra: {pName}
-              </option>
-            ))}
-          </select>
+            onChange={setPartnerFilter}
+            options={uniquePartnerNames.map((pName) => ({
+              value: pName,
+              label: pName,
+            }))}
+            allLabel={`Semua Toko Mitra (${uniquePartnerNames.length})`}
+            placeholder="Ketik nama toko mitra..."
+            ariaLabel="Pilih atau ketik Toko Mitra"
+            className="w-full md:w-60 shrink-0"
+          />
 
-          <select
+          <SearchableSelect
             value={salesFilter}
-            onChange={(e) => setSalesFilter(e.target.value)}
-            className="px-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-xl focus:outline-none focus:border-brand-600"
-          >
-            <option value="all">Semua Sales Pengantar ({uniqueSalesNames.length})</option>
-            {uniqueSalesNames.map((s) => (
-              <option key={s} value={s}>
-                Sales: {s}
-              </option>
-            ))}
-          </select>
+            onChange={setSalesFilter}
+            options={uniqueSalesNames.map((s) => ({
+              value: s,
+              label: s,
+            }))}
+            allLabel={`Semua Sales (${uniqueSalesNames.length})`}
+            placeholder="Ketik nama sales..."
+            ariaLabel="Pilih atau ketik Sales Pengantar"
+            className="w-full md:w-56 shrink-0"
+          />
         </div>
 
-        {canDelete && viewMode === 'list' && (
-          <BulkSelectionBar
-            selectedCount={selectedIds.length}
-            totalSelectableCount={filteredConsignments.length}
-            allOnPageSelected={allOnPageSelected}
-            itemLabel="nota konsinyasi"
-            deleting={bulkDeleting}
-            onSelectAllFiltered={() => setSelectedIds(filteredConsignments.map((r) => r.id))}
-            onClearSelection={() => setSelectedIds([])}
-            onRequestDelete={() => setBulkConfirmOpen(true)}
-          />
+        {canDelete && filteredConsignments.length > 0 && (
+          <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800/70 space-y-2">
+            {viewMode !== 'list' && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={allFilteredSelected}
+                    ref={(el) => {
+                      if (el) el.indeterminate = someFilteredSelected;
+                    }}
+                    onChange={() =>
+                      toggleSelectIds(filteredConsignments.map((r) => r.id))
+                    }
+                    className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                  />
+                  <span>
+                    Pilih semua ({formatNumber(filteredConsignments.length)} nota konsinyasi)
+                  </span>
+                </label>
+                {selectedIds.length > 0 && (
+                  <span className="text-[11px] font-mono text-rose-600 dark:text-rose-400 font-semibold">
+                    {formatNumber(selectedIds.length)} dipilih
+                  </span>
+                )}
+              </div>
+            )}
+
+            <BulkSelectionBar
+              selectedCount={selectedIds.length}
+              totalSelectableCount={filteredConsignments.length}
+              allOnPageSelected={viewMode === 'list' ? allOnPageSelected : allFilteredSelected}
+              itemLabel="nota konsinyasi"
+              deleting={bulkDeleting}
+              onSelectAllFiltered={() => setSelectedIds(filteredConsignments.map((r) => r.id))}
+              onClearSelection={() => setSelectedIds([])}
+              onRequestDelete={() => setBulkConfirmOpen(true)}
+            />
+          </div>
         )}
       </div>
 
@@ -980,26 +1026,44 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
               const isOpen =
                 expandedGroups[`partner:${grp.key}`] ?? (partnerGroups.length <= 3 || partnerFilter !== 'all');
               const salesLabel = Array.from(grp.salesList).join(', ') || '-';
+              const groupIds = grp.records.map((r) => r.id);
+              const allGrpSelected =
+                groupIds.length > 0 && groupIds.every((id) => selectedSet.has(id));
+              const someGrpSelected =
+                !allGrpSelected && groupIds.some((id) => selectedSet.has(id));
               return (
                 <div
                   key={grp.key}
                   className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl overflow-hidden"
                 >
                   <div className="px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-zinc-50/60 dark:bg-zinc-900/40">
-                    <button
-                      type="button"
-                      onClick={() => toggleGroupExpand(`partner:${grp.key}`)}
-                      className="flex items-start gap-3 text-left flex-1 min-w-0 cursor-pointer"
-                    >
-                      <div className="mt-0.5 text-zinc-400">
-                        {isOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Store className="w-4 h-4 text-brand-700 dark:text-brand-400 shrink-0" />
-                          <span className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
-                            {grp.partnerName}
-                          </span>
+                    <div className="flex items-start gap-2.5 flex-1 min-w-0">
+                      {canDelete && (
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih semua nota ${grp.partnerName}`}
+                          checked={allGrpSelected}
+                          ref={(el) => {
+                            if (el) el.indeterminate = someGrpSelected;
+                          }}
+                          onChange={() => toggleSelectIds(groupIds)}
+                          className="mt-1 h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer shrink-0"
+                        />
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => toggleGroupExpand(`partner:${grp.key}`)}
+                        className="flex items-start gap-2.5 text-left flex-1 min-w-0 cursor-pointer"
+                      >
+                        <div className="mt-0.5 text-zinc-400">
+                          {isOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Store className="w-4 h-4 text-brand-700 dark:text-brand-400 shrink-0" />
+                            <span className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+                              {grp.partnerName}
+                            </span>
                           <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-[11px] font-mono text-zinc-600 dark:text-zinc-300">
                             {grp.records.length} nota
                           </span>
@@ -1022,7 +1086,8 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                           {grp.address && <span>· {grp.address}</span>}
                         </div>
                       </div>
-                    </button>
+                      </button>
+                    </div>
 
                     <div className="flex flex-wrap items-center gap-3 lg:gap-4 shrink-0">
                       <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">
@@ -1076,6 +1141,20 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                       <table className="w-full text-left border-collapse text-xs">
                         <thead>
                           <tr className="bg-zinc-50 dark:bg-zinc-900/60 border-b border-zinc-200/80 dark:border-zinc-800 text-[11px] text-zinc-500 dark:text-zinc-400">
+                            {canDelete && (
+                              <th className="py-2.5 pl-4 pr-1 w-9">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Pilih semua nota ${grp.partnerName}`}
+                                  checked={allGrpSelected}
+                                  ref={(el) => {
+                                    if (el) el.indeterminate = someGrpSelected;
+                                  }}
+                                  onChange={() => toggleSelectIds(groupIds)}
+                                  className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                                />
+                              </th>
+                            )}
                             <th className="py-2.5 px-4">Nota &amp; Tanggal</th>
                             <th className="py-2.5 px-3">Sales &amp; Barang</th>
                             <th className="py-2.5 px-3 text-center">Titip / Laku / Retur / Sisa</th>
@@ -1085,8 +1164,28 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                          {grp.records.map((rec) => (
-                            <tr key={rec.id} className="hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40">
+                          {grp.records.map((rec) => {
+                            const isSelected = selectedSet.has(rec.id);
+                            return (
+                            <tr
+                              key={rec.id}
+                              className={
+                                isSelected
+                                  ? 'bg-rose-50/50 dark:bg-rose-950/20'
+                                  : 'hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40'
+                              }
+                            >
+                              {canDelete && (
+                                <td className="py-2.5 pl-4 pr-1 align-top w-9">
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Pilih nota ${rec.consignmentNumber}`}
+                                    checked={isSelected}
+                                    onChange={() => toggleSelectOne(rec.id)}
+                                    className="mt-0.5 h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                                  />
+                                </td>
+                              )}
                               <td className="py-2.5 px-4 align-top">
                                 <div className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
                                   {rec.consignmentNumber}
@@ -1192,7 +1291,8 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                                 </div>
                               </td>
                             </tr>
-                          ))}
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -1218,26 +1318,44 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
             salesGroups.map((grp) => {
               const isOpen =
                 expandedGroups[`sales:${grp.key}`] ?? (salesGroups.length <= 3 || salesFilter !== 'all');
+              const groupIds = grp.records.map((r) => r.id);
+              const allGrpSelected =
+                groupIds.length > 0 && groupIds.every((id) => selectedSet.has(id));
+              const someGrpSelected =
+                !allGrpSelected && groupIds.some((id) => selectedSet.has(id));
               return (
                 <div
                   key={grp.key}
                   className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl overflow-hidden"
                 >
                   <div className="px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-zinc-50/60 dark:bg-zinc-900/40">
-                    <button
-                      type="button"
-                      onClick={() => toggleGroupExpand(`sales:${grp.key}`)}
-                      className="flex items-start gap-3 text-left flex-1 min-w-0 cursor-pointer"
-                    >
-                      <div className="mt-0.5 text-zinc-400">
-                        {isOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Truck className="w-4 h-4 text-brand-700 dark:text-brand-400 shrink-0" />
-                          <span className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
-                            Sales: {grp.salesName}
-                          </span>
+                    <div className="flex items-start gap-2.5 flex-1 min-w-0">
+                      {canDelete && (
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih semua nota sales ${grp.salesName}`}
+                          checked={allGrpSelected}
+                          ref={(el) => {
+                            if (el) el.indeterminate = someGrpSelected;
+                          }}
+                          onChange={() => toggleSelectIds(groupIds)}
+                          className="mt-1 h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer shrink-0"
+                        />
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => toggleGroupExpand(`sales:${grp.key}`)}
+                        className="flex items-start gap-2.5 text-left flex-1 min-w-0 cursor-pointer"
+                      >
+                        <div className="mt-0.5 text-zinc-400">
+                          {isOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Truck className="w-4 h-4 text-brand-700 dark:text-brand-400 shrink-0" />
+                            <span className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+                              Sales: {grp.salesName}
+                            </span>
                           <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-[11px] font-mono text-zinc-600 dark:text-zinc-300">
                             {grp.partnerNames.size} toko mitra · {grp.records.length} nota
                           </span>
@@ -1256,7 +1374,8 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                           Mitra: {Array.from(grp.partnerNames).join(', ') || '-'}
                         </div>
                       </div>
-                    </button>
+                      </button>
+                    </div>
 
                     <div className="flex flex-wrap items-center gap-3 lg:gap-4 shrink-0">
                       <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">
@@ -1300,6 +1419,20 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                       <table className="w-full text-left border-collapse text-xs">
                         <thead>
                           <tr className="bg-zinc-50 dark:bg-zinc-900/60 border-b border-zinc-200/80 dark:border-zinc-800 text-[11px] text-zinc-500 dark:text-zinc-400">
+                            {canDelete && (
+                              <th className="py-2.5 pl-4 pr-1 w-9">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Pilih semua nota sales ${grp.salesName}`}
+                                  checked={allGrpSelected}
+                                  ref={(el) => {
+                                    if (el) el.indeterminate = someGrpSelected;
+                                  }}
+                                  onChange={() => toggleSelectIds(groupIds)}
+                                  className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                                />
+                              </th>
+                            )}
                             <th className="py-2.5 px-4">Toko Mitra</th>
                             <th className="py-2.5 px-3">Nota &amp; Tanggal</th>
                             <th className="py-2.5 px-3 text-center">Titip / Laku / Retur / Sisa</th>
@@ -1309,8 +1442,28 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                          {grp.records.map((rec) => (
-                            <tr key={rec.id} className="hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40">
+                          {grp.records.map((rec) => {
+                            const isSelected = selectedSet.has(rec.id);
+                            return (
+                            <tr
+                              key={rec.id}
+                              className={
+                                isSelected
+                                  ? 'bg-rose-50/50 dark:bg-rose-950/20'
+                                  : 'hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40'
+                              }
+                            >
+                              {canDelete && (
+                                <td className="py-2.5 pl-4 pr-1 align-top w-9">
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Pilih nota ${rec.consignmentNumber}`}
+                                    checked={isSelected}
+                                    onChange={() => toggleSelectOne(rec.id)}
+                                    className="mt-0.5 h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                                  />
+                                </td>
+                              )}
                               <td className="py-2.5 px-4 align-top">
                                 <div className="font-semibold text-zinc-900 dark:text-zinc-100">
                                   {rec.partnerStoreName}
@@ -1395,10 +1548,21 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                                   >
                                     <FileText className="w-3.5 h-3.5" />
                                   </button>
+                                  {canDelete && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteRecord(rec)}
+                                      className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-400 hover:text-rose-600 cursor-pointer"
+                                      title="Hapus nota"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
                                 </div>
                               </td>
                             </tr>
-                          ))}
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>

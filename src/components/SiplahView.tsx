@@ -53,6 +53,7 @@ import {
   DEFAULT_PAGE_SIZE,
   TablePagination,
 } from './TablePagination';
+import { SearchableSelect } from './SearchableSelect';
 
 interface SiplahViewProps {
   store: StoreConfig;
@@ -1026,6 +1027,22 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
     );
   };
 
+  const toggleSelectIds = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const allSelected = ids.every((id) => selectedSet.has(id));
+    if (allSelected) {
+      const removeSet = new Set(ids);
+      setSelectedIds((prev) => prev.filter((id) => !removeSet.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...ids])));
+    }
+  };
+
+  const allFilteredSelected =
+    filteredOrders.length > 0 && filteredOrders.every((o) => selectedSet.has(o.id));
+  const someFilteredSelected =
+    !allFilteredSelected && filteredOrders.some((o) => selectedSet.has(o.id));
+
   const toggleSelectPage = () => {
     const pageIds = paginatedOrders.map((o) => o.id);
     if (allOnPageSelected) {
@@ -1170,7 +1187,7 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
       </div>
 
       {/* Main Orders Container with Per Sekolah / Per Akun SIPLah / Semua Invoice views */}
-      <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl overflow-hidden">
+      <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl overflow-visible">
         <div className="p-4 border-b border-zinc-200/90 dark:border-zinc-800 space-y-3">
           {/* Row 1: View Mode Switcher + Search */}
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -1245,34 +1262,34 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <select
-                aria-label="Filter berdasarkan Sekolah"
+              <SearchableSelect
                 value={schoolFilter}
-                onChange={(e) => setSchoolFilter(e.target.value)}
-                className="px-2.5 py-1.5 text-xs font-medium bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200/90 dark:border-zinc-800 rounded-lg text-zinc-700 dark:text-zinc-200 focus:outline-none focus:border-brand-600 max-w-[220px]"
-              >
-                <option value="all">Semua Sekolah ({uniqueSchools.length})</option>
-                {uniqueSchools.map((s) => (
-                  <option key={s.key} value={s.key}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
+                onChange={setSchoolFilter}
+                options={uniqueSchools.map((s) => ({
+                  value: s.key,
+                  label: s.name,
+                }))}
+                allLabel={`Semua Sekolah (${uniqueSchools.length})`}
+                placeholder="Ketik nama sekolah..."
+                ariaLabel="Pilih atau ketik nama Sekolah"
+                className="w-full sm:w-60"
+              />
 
-              <select
-                aria-label="Filter berdasarkan Akun SIPLah Penyedia"
+              <SearchableSelect
                 value={accountFilter}
-                onChange={(e) => setAccountFilter(e.target.value)}
-                className="px-2.5 py-1.5 text-xs font-medium bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200/90 dark:border-zinc-800 rounded-lg text-zinc-700 dark:text-zinc-200 focus:outline-none focus:border-brand-600 max-w-[220px]"
-              >
-                <option value="all">Semua Akun SIPLah ({uniqueSiplahAccounts.length})</option>
-                {uniqueSiplahAccounts.map((acc) => (
-                  <option key={acc} value={acc}>
-                    Akun: {acc}
-                  </option>
-                ))}
-                <option value="__EMPTY__">Tanpa Akun SIPLah</option>
-              </select>
+                onChange={setAccountFilter}
+                options={[
+                  ...uniqueSiplahAccounts.map((acc) => ({
+                    value: acc,
+                    label: acc,
+                  })),
+                  { value: '__EMPTY__', label: 'Tanpa Akun SIPLah' },
+                ]}
+                allLabel={`Semua Akun SIPLah (${uniqueSiplahAccounts.length})`}
+                placeholder="Ketik akun SIPLah..."
+                ariaLabel="Pilih atau ketik Akun SIPLah Penyedia"
+                className="w-full sm:w-56"
+              />
 
               {(schoolFilter !== 'all' || accountFilter !== 'all' || statusFilter !== 'all' || search.trim()) && (
                 <button
@@ -1291,6 +1308,47 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Global Pilih Semua + Bulk Selection Bar across all views */}
+        {canDelete && filteredOrders.length > 0 && (
+          <>
+            {viewMode !== 'list' && (
+              <div className="px-4 py-2.5 border-b border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/40 flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={allFilteredSelected}
+                    ref={(el) => {
+                      if (el) el.indeterminate = someFilteredSelected;
+                    }}
+                    onChange={() =>
+                      toggleSelectIds(filteredOrders.map((o) => o.id))
+                    }
+                    className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                  />
+                  <span>
+                    Pilih semua ({formatNumber(filteredOrders.length)} invoice SIPLah)
+                  </span>
+                </label>
+                {selectedIds.length > 0 && (
+                  <span className="text-[11px] font-mono text-rose-600 dark:text-rose-400 font-semibold">
+                    {formatNumber(selectedIds.length)} dipilih
+                  </span>
+                )}
+              </div>
+            )}
+            <BulkSelectionBar
+              selectedCount={selectedIds.length}
+              totalSelectableCount={filteredOrders.length}
+              allOnPageSelected={viewMode === 'list' ? allOnPageSelected : allFilteredSelected}
+              itemLabel="invoice SIPLah"
+              deleting={bulkDeleting}
+              onSelectAllFiltered={() => setSelectedIds(filteredOrders.map((o) => o.id))}
+              onClearSelection={() => setSelectedIds([])}
+              onRequestDelete={() => setBulkConfirmOpen(true)}
+            />
+          </>
+        )}
 
         {/* Empty State */}
         {filteredOrders.length === 0 ? (
@@ -1329,6 +1387,11 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
               const defaultOpen =
                 schoolFilter !== 'all' || schoolGroups.length <= 4 || idx === 0;
               const isExpanded = expandedGroups[gKey] ?? defaultOpen;
+              const groupIds = group.orders.map((o) => o.id);
+              const allGrpSelected =
+                groupIds.length > 0 && groupIds.every((id) => selectedSet.has(id));
+              const someGrpSelected =
+                !allGrpSelected && groupIds.some((id) => selectedSet.has(id));
 
               return (
                 <div
@@ -1348,7 +1411,20 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                     }}
                     className="px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-zinc-50/80 dark:hover:bg-zinc-800/40 cursor-pointer transition-colors"
                   >
-                    <div className="flex items-start gap-3 min-w-0">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      {canDelete && (
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih semua invoice ${group.schoolName}`}
+                          checked={allGrpSelected}
+                          ref={(el) => {
+                            if (el) el.indeterminate = someGrpSelected;
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => toggleSelectIds(groupIds)}
+                          className="mt-1 h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer shrink-0"
+                        />
+                      )}
                       <div className="mt-0.5 text-zinc-400 dark:text-zinc-500 shrink-0">
                         {isExpanded ? (
                           <ChevronDown className="w-4 h-4" />
@@ -1440,6 +1516,20 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                       <table className="w-full text-left border-collapse">
                         <thead>
                           <tr className="bg-zinc-50/80 dark:bg-zinc-900/60 border-b border-zinc-200/80 dark:border-zinc-800 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                            {canDelete && (
+                              <th className="py-2.5 pl-4 pr-1 w-9">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Pilih semua invoice ${group.schoolName}`}
+                                  checked={allGrpSelected}
+                                  ref={(el) => {
+                                    if (el) el.indeterminate = someGrpSelected;
+                                  }}
+                                  onChange={() => toggleSelectIds(groupIds)}
+                                  className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                                />
+                              </th>
+                            )}
                             <th className="py-2.5 px-4">No. Invoice &amp; Tanggal</th>
                             <th className="py-2.5 px-3">Akun SIPLah &amp; PO</th>
                             <th className="py-2.5 px-3 text-right">Terima SIPLah</th>
@@ -1452,6 +1542,7 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                         </thead>
                         <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-xs">
                           {group.orders.map((ord) => {
+                            const isSelected = selectedSet.has(ord.id);
                             const linkedGoodsCount = ord.goodsItems.filter(
                               (g) => g.productId && g.deductStock
                             ).length;
@@ -1465,8 +1556,23 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                             return (
                               <tr
                                 key={ord.id}
-                                className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40"
+                                className={
+                                  isSelected
+                                    ? 'bg-rose-50/50 dark:bg-rose-950/20'
+                                    : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/40'
+                                }
                               >
+                                {canDelete && (
+                                  <td className="py-2.5 pl-4 pr-1 w-9">
+                                    <input
+                                      type="checkbox"
+                                      aria-label={`Pilih invoice ${ord.invoiceNumber}`}
+                                      checked={isSelected}
+                                      onChange={() => toggleSelectOne(ord.id)}
+                                      className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                                    />
+                                  </td>
+                                )}
                                 <td className="py-2.5 px-4">
                                   <div className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
                                     {ord.invoiceNumber}
@@ -1620,6 +1726,11 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
               const defaultOpen =
                 accountFilter !== 'all' || accountGroups.length <= 4 || idx === 0;
               const isExpanded = expandedGroups[gKey] ?? defaultOpen;
+              const groupIds = Array.from(group.orderIds);
+              const allGrpSelected =
+                groupIds.length > 0 && groupIds.every((id) => selectedSet.has(id));
+              const someGrpSelected =
+                !allGrpSelected && groupIds.some((id) => selectedSet.has(id));
 
               return (
                 <div
@@ -1639,7 +1750,20 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                     }}
                     className="px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-zinc-50/80 dark:hover:bg-zinc-800/40 cursor-pointer transition-colors"
                   >
-                    <div className="flex items-start gap-3 min-w-0">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      {canDelete && (
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih semua invoice akun ${group.accountName}`}
+                          checked={allGrpSelected}
+                          ref={(el) => {
+                            if (el) el.indeterminate = someGrpSelected;
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => toggleSelectIds(groupIds)}
+                          className="mt-1 h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer shrink-0"
+                        />
+                      )}
                       <div className="mt-0.5 text-zinc-400 dark:text-zinc-500 shrink-0">
                         {isExpanded ? (
                           <ChevronDown className="w-4 h-4" />
@@ -1718,6 +1842,20 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                       <table className="w-full text-left border-collapse">
                         <thead>
                           <tr className="bg-zinc-50/80 dark:bg-zinc-900/60 border-b border-zinc-200/80 dark:border-zinc-800 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                            {canDelete && (
+                              <th className="py-2.5 pl-4 pr-1 w-9">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Pilih semua invoice akun ${group.accountName}`}
+                                  checked={allGrpSelected}
+                                  ref={(el) => {
+                                    if (el) el.indeterminate = someGrpSelected;
+                                  }}
+                                  onChange={() => toggleSelectIds(groupIds)}
+                                  className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                                />
+                              </th>
+                            )}
                             <th className="py-2.5 px-4">Sekolah &amp; Invoice</th>
                             <th className="py-2.5 px-3">Kode PO / Keterangan</th>
                             <th className="py-2.5 px-3 text-right">Total Invoice PO</th>
@@ -1728,11 +1866,28 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-xs">
-                          {group.rows.map(({ order: ord, po, poIndex }) => (
+                          {group.rows.map(({ order: ord, po, poIndex }) => {
+                            const isSelected = selectedSet.has(ord.id);
+                            return (
                             <tr
                               key={`${ord.id}_${po.id}_${poIndex}`}
-                              className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40"
+                              className={
+                                isSelected
+                                  ? 'bg-rose-50/50 dark:bg-rose-950/20'
+                                  : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/40'
+                              }
                             >
+                              {canDelete && (
+                                <td className="py-2.5 pl-4 pr-1 w-9">
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Pilih invoice ${ord.invoiceNumber}`}
+                                    checked={isSelected}
+                                    onChange={() => toggleSelectOne(ord.id)}
+                                    className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 focus:ring-brand-600 cursor-pointer"
+                                  />
+                                </td>
+                              )}
                               <td className="py-2.5 px-4">
                                 <div className="font-semibold text-zinc-900 dark:text-zinc-100">
                                   {ord.schoolName}
@@ -1811,10 +1966,21 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
                                       <Edit3 className="w-3.5 h-3.5" />
                                     </button>
                                   )}
+                                  {canDelete && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteOrder(ord)}
+                                      title="Hapus Invoice SIPLah"
+                                      className="p-1.5 text-zinc-400 dark:text-zinc-500 hover:text-red-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
                                 </div>
                               </td>
                             </tr>
-                          ))}
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -1826,18 +1992,6 @@ export const SiplahView: React.FC<SiplahViewProps> = ({
         ) : (
           /* VIEW 3: SEMUA INVOICE (FLAT PAGINATED TABLE) */
           <>
-            {canDelete && (
-              <BulkSelectionBar
-                selectedCount={selectedIds.length}
-                totalSelectableCount={filteredOrders.length}
-                allOnPageSelected={allOnPageSelected}
-                itemLabel="invoice SIPLah"
-                deleting={bulkDeleting}
-                onSelectAllFiltered={() => setSelectedIds(filteredOrders.map((o) => o.id))}
-                onClearSelection={() => setSelectedIds([])}
-                onRequestDelete={() => setBulkConfirmOpen(true)}
-              />
-            )}
 
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
