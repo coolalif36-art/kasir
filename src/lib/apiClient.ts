@@ -2756,6 +2756,421 @@ export async function markPurchasePaidApi(
   return { purchase: po };
 }
 
+export async function updateDistributorPurchaseApi(
+  purchaseId: string,
+  payload: {
+    branchId?: string;
+    distributorId: string;
+    invoiceNumber: string;
+    updateCostPrice: boolean;
+    paymentMethod?: PurchasePaymentMethod;
+    dueDate?: string;
+    discountAmount?: number;
+    notes: string;
+    items: Array<{ productId: string; qty: number; unitCost: number }>;
+  }
+): Promise<{ purchase: DistributorPurchase }> {
+  const { db, user } = await requireActiveContext(false);
+  assertPerm(db, user, 'stock_adjust');
+  const existing = db.purchases.find((p) => p.id === purchaseId);
+  if (!existing) throw new Error('Faktur pembelian tidak ditemukan.');
+
+  const prevBranch = db.branches.find((b) => b.id === existing.branchId) || getMainBranch(db);
+  const nextBranch = resolveAuthorizedBranch(db, user, payload.branchId || existing.branchId, true);
+  const distributor = db.distributors.find((d) => d.id === payload.distributorId);
+  if (!distributor) throw new Error('Distributor tidak ditemukan.');
+  if (!Array.isArray(payload.items) || payload.items.length === 0) {
+    throw new Error('Tambahkan minimal 1 item barang pembelian.');
+  }
+
+  const now = new Date().toISOString();
+  const invoiceNumber = cleanStr(payload.invoiceNumber, 60) || existing.invoiceNumber;
+
+  const newItems: DistributorPurchaseItem[] = [];
+  for (const row of payload.items) {
+    const prod = db.products.find((p) => p.id === row.productId);
+    if (!prod) continue;
+    const qty = Math.max(1, Math.round(cleanNum(row.qty, 1, 1_000_000)));
+    const unitCost = cleanNum(row.unitCost);
+    newItems.push({
+      productId: prod.id,
+      sku: prod.sku,
+      productName: prod.name,
+      unit: prod.unit,
+      qty,
+      unitCost,
+      lineTotal: Math.round(qty * unitCost),
+    });
+  }
+
+  if (newItems.length === 0) throw new Error('Tidak ada item valid pada faktur pembelian.');
+
+  // Compute exact stock delta per (branchId, productId)
+  const makeKey = (branchId: string, productId: string) => `${branchId}::${productId}`;
+  const oldQtyMap = new Map<string, { branchId: string; productId: string; qty: number }>();
+  for (const it of existing.items) {
+    const k = makeKey(prevBranch.id, it.productId);
+    const cur = oldQtyMap.get(k);
+    if (cur) cur.qty += it.qty;
+    else oldQtyMap.set(k, { branchId: prevBranch.id, productId: it.productId, qty: it.qty });
+  }
+
+  const newQtyMap = new Map<string, { branchId: string; productId: string; qty: number }>();
+  for (const it of newItems) {
+    const k = makeKey(nextBranch.id, it.productId);
+    const cur = newQtyMap.get(k);
+    if (cur) cur.qty += it.qty;
+    else newQtyMap.set(k, { branchId: nextBranch.id, productId: it.productId, qty: it.qty });
+  }
+
+  const allKeys = new Set<string>([...oldQtyMap.keys(), ...newQtyMap.keys()]);
+  for (const key of allKeys) {
+    const oldEntry = oldQtyMap.get(key);
+    const newEntry = newQtyMap.get(key);
+    const branchId = newEntry?.branchId || oldEntry?.branchId || nextBranch.id;
+    const productId = newEntry?.productId || oldEntry?.productId || '';
+    const delta = (newEntry?.qty || 0) - (oldEntry?.qty || 0);
+    if (delta === 0) continue;
+
+    const prod = db.products.find((p) => p.id === productId);
+    if (!prod) continue;
+    const targetBranch = db.branches.find((b) => b.id === branchId) || nextBranch;
+    const before = getBranchStock(db, prod, targetBranch.id);
+    const after = Math.max(0, before + delta);
+    setBranchStock(db, prod, targetBranch.id, after);
+    prod.updatedAt = now;
+
+    db.stockLogs.unshift({
+      id: genId('slg'),
+      branchId: targetBranch.id,
+      branchName: targetBranch.name,
+      productId: prod.id,
+      productName: prod.name,
+      type: delta > 0 ? 'restock' : 'adjustment',
+      quantityChange: after - before,
+      stockBefore: before,
+      stockAfter: after,
+      reason:
+        delta > 0
+          ? `Edit pembelian (tambah stok) — ${distributor.name} (${invoiceNumber})`
+          : `Edit pembelian (kurangi/ganti item) — ${distributor.name} (${invoiceNumber})`,
+      referenceId: invoiceNumber,
+      actorId: user.id,
+      actorName: user.displayName,
+      createdAt: now,
+    });
+  }
+
+  // Optionally update HPP for items in the edited purchase
+  if (payload.updateCostPrice) {
+    for (const item of newItems) {
+      if (item.unitCost > 0) {
+        const prod = db.products.find((p) => p.id === item.productId);
+        if (prod) {
+          prod.costPrice = item.unitCost;
+          prod.updatedAt = now;
+        }
+      }
+    }
+  }
+
+  const subtotal = newItems.reduce((s, i) => s + i.lineTotal, 0);
+  const discountAmount = Math.min(subtotal, cleanNum(payload.discountAmount));
+  const totalAmount = Math.max(0, subtotal - discountAmount);
+  const paymentMethod: PurchasePaymentMethod = payload.paymentMethod || existing.paymentMethod || 'cash';
+  let paymentStatus: 'paid' | 'unpaid' = existing.paymentStatus || 'paid';
+  if (paymentMethod !== 'credit') {
+    paymentStatus = 'paid';
+  } else if (existing.paymentMethod !== 'credit') {
+    paymentStatus = 'unpaid';
+  }
+
+  existing.invoiceNumber = invoiceNumber;
+  existing.branchId = nextBranch.id;
+  existing.branchName = nextBranch.name;
+  existing.distributorId = distributor.id;
+  existing.distributorName = distributor.name;
+  existing.items = newItems;
+  existing.subtotal = subtotal;
+  existing.discountAmount = discountAmount;
+  existing.totalAmount = totalAmount;
+  existing.paymentMethod = paymentMethod;
+  existing.paymentStatus = paymentStatus;
+  existing.dueDate = paymentMethod === 'credit' ? cleanStr(payload.dueDate, 30) || undefined : undefined;
+  existing.paidAt = paymentStatus === 'paid' ? existing.paidAt || now : undefined;
+  existing.notes = cleanStr(payload.notes, 240);
+
+  recordAuditLog(
+    db,
+    user,
+    'inventory',
+    'Edit Pembelian Distributor',
+    `Mengubah faktur ${invoiceNumber} dari ${distributor.name} (Rp ${totalAmount.toLocaleString('id-ID')})`,
+    { targetId: existing.id, branch: nextBranch }
+  );
+  await persistDb(db);
+  return { purchase: existing };
+}
+
+function reversePurchaseStock(
+  db: PosDatabase,
+  user: StoredUser,
+  po: DistributorPurchase,
+  reasonPrefix: string
+): void {
+  const branch = db.branches.find((b) => b.id === po.branchId) || getMainBranch(db);
+  const now = new Date().toISOString();
+  for (const item of po.items) {
+    const prod = db.products.find((p) => p.id === item.productId);
+    if (!prod || item.qty <= 0) continue;
+    const before = getBranchStock(db, prod, branch.id);
+    const after = Math.max(0, before - item.qty);
+    setBranchStock(db, prod, branch.id, after);
+    prod.updatedAt = now;
+
+    db.stockLogs.unshift({
+      id: genId('slg'),
+      branchId: branch.id,
+      branchName: branch.name,
+      productId: prod.id,
+      productName: prod.name,
+      type: 'adjustment',
+      quantityChange: after - before,
+      stockBefore: before,
+      stockAfter: after,
+      reason: `${reasonPrefix} ${po.invoiceNumber} (${po.distributorName})`,
+      referenceId: po.invoiceNumber,
+      actorId: user.id,
+      actorName: user.displayName,
+      createdAt: now,
+    });
+  }
+}
+
+export async function deleteDistributorPurchaseApi(purchaseId: string): Promise<void> {
+  const { db, user } = await requireActiveContext(false);
+  assertPerm(db, user, 'stock_adjust');
+  const po = db.purchases.find((p) => p.id === purchaseId);
+  if (!po) throw new Error('Faktur pembelian tidak ditemukan.');
+
+  reversePurchaseStock(db, user, po, 'Hapus faktur pembelian');
+  db.purchases = db.purchases.filter((p) => p.id !== purchaseId);
+
+  const branch = db.branches.find((b) => b.id === po.branchId) || getMainBranch(db);
+  recordAuditLog(
+    db,
+    user,
+    'inventory',
+    'Hapus Pembelian Distributor',
+    `Menghapus faktur ${po.invoiceNumber} (${po.distributorName}) & mengurangi stok masuk terkait`,
+    { targetId: po.id, branch }
+  );
+  await persistDb(db);
+}
+
+export async function bulkDeleteDistributorPurchasesApi(
+  purchaseIds: string[]
+): Promise<{ deletedCount: number }> {
+  const { db, user } = await requireActiveContext(false);
+  assertPerm(db, user, 'stock_adjust');
+  const idSet = new Set(purchaseIds);
+  if (idSet.size === 0) return { deletedCount: 0 };
+
+  const targets = db.purchases.filter((p) => idSet.has(p.id));
+  for (const po of targets) {
+    reversePurchaseStock(db, user, po, 'Hapus massal pembelian');
+  }
+
+  db.purchases = db.purchases.filter((p) => !idSet.has(p.id));
+
+  if (targets.length > 0) {
+    recordAuditLog(
+      db,
+      user,
+      'inventory',
+      'Hapus Massal Pembelian',
+      `Menghapus ${targets.length} faktur pembelian & mengoreksi stok cabang`,
+      { branch: getMainBranch(db) }
+    );
+    await persistDb(db);
+  }
+  return { deletedCount: targets.length };
+}
+
+export interface BulkImportPurchaseInvoiceInput {
+  branchId?: string;
+  distributorId?: string;
+  distributorName?: string;
+  invoiceNumber?: string;
+  purchaseDate?: string;
+  paymentMethod?: PurchasePaymentMethod;
+  dueDate?: string;
+  discountAmount?: number;
+  notes?: string;
+  updateCostPrice?: boolean;
+  items: Array<{ productId: string; qty: number; unitCost: number }>;
+}
+
+export async function bulkImportDistributorPurchasesApi(
+  invoices: BulkImportPurchaseInvoiceInput[]
+): Promise<{
+  createdCount: number;
+  totalItemsCount: number;
+  totalBaseUnits: number;
+  createdDistributors: number;
+}> {
+  const { db, user } = await requireActiveContext(false);
+  assertPerm(db, user, 'stock_adjust');
+  if (!Array.isArray(invoices) || invoices.length === 0) {
+    throw new Error('Tidak ada faktur pembelian yang dipilih untuk diimpor.');
+  }
+
+  let createdCount = 0;
+  let totalItemsCount = 0;
+  let totalBaseUnits = 0;
+  let createdDistributors = 0;
+  const now = new Date().toISOString();
+
+  for (let idx = 0; idx < invoices.length; idx += 1) {
+    const rawInv = invoices[idx];
+    const branch = resolveAuthorizedBranch(db, user, rawInv.branchId, true);
+
+    let distributor = rawInv.distributorId
+      ? db.distributors.find((d) => d.id === rawInv.distributorId)
+      : undefined;
+
+    if (!distributor && rawInv.distributorName?.trim()) {
+      const targetNorm = rawInv.distributorName.trim().toLowerCase();
+      distributor = db.distributors.find(
+        (d) => d.name.toLowerCase() === targetNorm || d.code.toLowerCase() === targetNorm
+      );
+      if (!distributor) {
+        const cleanName = cleanStr(rawInv.distributorName, 120);
+        const autoCode = `DIST-${String(db.distributors.length + 1).padStart(3, '0')}`;
+        const newDist: Distributor = {
+          id: genId('dist'),
+          code: autoCode,
+          name: cleanName,
+          contactPerson: '-',
+          phone: '-',
+          email: '',
+          address: '-',
+          supplyCategory: 'ATK & Umum',
+          paymentTerms: 'Tunai / COD',
+          notes: 'Dibuat otomatis saat impor pembelian Excel',
+          active: true,
+          createdAt: now,
+          updatedAt: now,
+        };
+        db.distributors.unshift(newDist);
+        distributor = newDist;
+        createdDistributors += 1;
+      }
+    }
+
+    if (!distributor) {
+      throw new Error(`Faktur baris #${idx + 1} belum memiliki Distributor yang valid.`);
+    }
+
+    const items: DistributorPurchaseItem[] = [];
+    const invoiceNumber =
+      cleanStr(rawInv.invoiceNumber || '', 60) || `${genInvoiceNumber('PO')}-${idx + 1}`;
+    const createdAtIso =
+      rawInv.purchaseDate && /^\d{4}-\d{2}-\d{2}$/.test(rawInv.purchaseDate)
+        ? `${rawInv.purchaseDate}T09:00:00.000Z`
+        : now;
+
+    for (const row of rawInv.items || []) {
+      const prod = db.products.find((p) => p.id === row.productId);
+      if (!prod) continue;
+      const qty = Math.max(1, Math.round(cleanNum(row.qty, 1, 1_000_000)));
+      const unitCost = cleanNum(row.unitCost);
+      const before = getBranchStock(db, prod, branch.id);
+      const after = before + qty;
+      setBranchStock(db, prod, branch.id, after);
+      if (rawInv.updateCostPrice && unitCost > 0) prod.costPrice = unitCost;
+      prod.updatedAt = now;
+
+      items.push({
+        productId: prod.id,
+        sku: prod.sku,
+        productName: prod.name,
+        unit: prod.unit,
+        qty,
+        unitCost,
+        lineTotal: Math.round(qty * unitCost),
+      });
+
+      totalItemsCount += 1;
+      totalBaseUnits += qty;
+
+      db.stockLogs.unshift({
+        id: genId('slg'),
+        branchId: branch.id,
+        branchName: branch.name,
+        productId: prod.id,
+        productName: prod.name,
+        type: 'restock',
+        quantityChange: qty,
+        stockBefore: before,
+        stockAfter: after,
+        reason: `Impor Excel pembelian dari ${distributor.name} (${invoiceNumber})`,
+        referenceId: invoiceNumber,
+        actorId: user.id,
+        actorName: user.displayName,
+        createdAt: now,
+      });
+    }
+
+    if (items.length === 0) continue;
+
+    const subtotal = items.reduce((s, i) => s + i.lineTotal, 0);
+    const discountAmount = Math.min(subtotal, cleanNum(rawInv.discountAmount));
+    const totalAmount = Math.max(0, subtotal - discountAmount);
+    const paymentMethod: PurchasePaymentMethod = rawInv.paymentMethod || 'cash';
+    const paymentStatus = paymentMethod === 'credit' ? 'unpaid' : 'paid';
+
+    const purchase: DistributorPurchase = {
+      id: genId('po'),
+      invoiceNumber,
+      branchId: branch.id,
+      branchName: branch.name,
+      distributorId: distributor.id,
+      distributorName: distributor.name,
+      items,
+      subtotal,
+      discountAmount,
+      totalAmount,
+      paymentMethod,
+      paymentStatus,
+      dueDate: paymentMethod === 'credit' ? cleanStr(rawInv.dueDate || '', 30) || undefined : undefined,
+      paidAt: paymentStatus === 'paid' ? createdAtIso : undefined,
+      notes: cleanStr(rawInv.notes || '', 240),
+      actorId: user.id,
+      actorName: user.displayName,
+      createdAt: createdAtIso,
+    };
+
+    db.purchases.unshift(purchase);
+    createdCount += 1;
+  }
+
+  if (createdCount === 0) {
+    throw new Error('Tidak ada baris barang yang cocok dengan Master Data untuk diimpor.');
+  }
+
+  recordAuditLog(
+    db,
+    user,
+    'inventory',
+    'Impor Excel Pembelian',
+    `Mengimpor ${createdCount} faktur pembelian (${totalItemsCount} item, +${totalBaseUnits} unit masuk stok)`,
+    { branch: getMainBranch(db) }
+  );
+  await persistDb(db);
+  return { createdCount, totalItemsCount, totalBaseUnits, createdDistributors };
+}
+
 export async function createStockOpnameApi(payload: {
   branchId?: string;
   opnameNumber?: string;
@@ -4432,6 +4847,27 @@ export interface ConsignmentCreatePayload {
   }>;
 }
 
+export interface ConsignmentUpdatePayload {
+  branchId?: string;
+  consignmentDate: string;
+  dueDate?: string;
+  partnerStoreName: string;
+  partnerPhone?: string;
+  partnerAddress?: string;
+  partnerMemberId?: string;
+  salesName: string;
+  commissionPercent?: number;
+  notes?: string;
+  items: Array<{
+    id?: string;
+    productId: string;
+    qtyConsigned: number;
+    unit: string;
+    baseQtyMultiplier?: number;
+    unitPrice: number;
+  }>;
+}
+
 export interface ConsignmentVisitPayload {
   salesName: string;
   visitedAt?: string;
@@ -4685,6 +5121,244 @@ export async function createConsignmentApi(
     'Buat Titipan Konsinyasi',
     `Menitipkan ${record.totalConsignedQty} item (${consignmentNumber}) ke ${partnerStoreName} via Sales ${salesName}`,
     { targetId: record.id, branch }
+  );
+  await persistDb(db);
+  return { consignment: record };
+}
+
+export async function updateConsignmentApi(
+  id: string,
+  payload: ConsignmentUpdatePayload
+): Promise<{ consignment: ConsignmentRecord }> {
+  const { db, user } = await requireActiveContext(false);
+  if (
+    !hasPermission(db, user, 'pos_checkout') &&
+    !hasPermission(db, user, 'stock_adjust') &&
+    !hasPermission(db, user, 'receivables_manage')
+  ) {
+    throw new Error('Peran Anda tidak memiliki hak akses untuk mengedit nota konsinyasi.');
+  }
+
+  const record = db.consignments.find((c) => c.id === id);
+  if (!record) throw new Error('Data konsinyasi tidak ditemukan.');
+  if (record.status === 'voided') {
+    throw new Error('Nota konsinyasi yang sudah dibatalkan tidak bisa diedit.');
+  }
+
+  const prevBranch = db.branches.find((b) => b.id === record.branchId) || getMainBranch(db);
+  const nextBranch = resolveAuthorizedBranch(db, user, payload.branchId || record.branchId, true);
+  const partnerStoreName = cleanStr(payload.partnerStoreName, 140);
+  const salesName = cleanStr(payload.salesName, 100);
+  if (!partnerStoreName) throw new Error('Nama toko mitra / toko kecil wajib diisi.');
+  if (!salesName) throw new Error('Nama sales pengantar wajib diisi.');
+  if (!Array.isArray(payload.items) || payload.items.length === 0) {
+    throw new Error('Minimal harus ada satu barang di nota konsinyasi.');
+  }
+
+  const prevItemsById = new Map<string, ConsignmentItem>();
+  for (const item of record.items) {
+    prevItemsById.set(item.id, item);
+  }
+
+  const incomingIds = new Set(
+    payload.items.map((it) => it.id).filter((val): val is string => Boolean(val))
+  );
+
+  // Guard: items that already have recorded sales or returns cannot be removed outright
+  for (const oldItem of record.items) {
+    if (!incomingIds.has(oldItem.id) && (oldItem.qtySold > 0 || oldItem.qtyReturned > 0)) {
+      throw new Error(
+        `Barang "${oldItem.name}" sudah tercatat laku (${oldItem.qtySold}) atau retur (${oldItem.qtyReturned}) sehingga tidak bisa dihapus. Anda tetap bisa mengubah qty minimal ${oldItem.qtySold + oldItem.qtyReturned} ${oldItem.unit} atau menambah barang lain.`
+      );
+    }
+  }
+
+  const resolvedItems: ConsignmentItem[] = [];
+  for (const raw of payload.items) {
+    const prod = db.products.find((p) => p.id === raw.productId);
+    if (!prod) throw new Error('Salah satu produk tidak ditemukan di Master Data.');
+    const qty = Math.max(0, Math.round(Number(raw.qtyConsigned) || 0));
+    const mult = Math.max(1, Math.round(Number(raw.baseQtyMultiplier) || 1));
+    const unitPrice = Math.max(0, Math.round(Number(raw.unitPrice) || 0));
+
+    const oldItem = raw.id ? prevItemsById.get(raw.id) : undefined;
+    const hasActivity = Boolean(oldItem && (oldItem.qtySold > 0 || oldItem.qtyReturned > 0));
+
+    if (hasActivity && oldItem) {
+      if (oldItem.productId !== prod.id || (oldItem.baseQtyMultiplier || 1) !== mult) {
+        throw new Error(
+          `Barang "${oldItem.name}" sudah tercatat laku/retur sehingga produk dan satuannya tidak dapat diganti. Tambahkan barang pengganti di baris baru.`
+        );
+      }
+      const minQty = oldItem.qtySold + oldItem.qtyReturned;
+      if (qty < minQty) {
+        throw new Error(
+          `Qty titipan "${oldItem.name}" minimal ${minQty} ${oldItem.unit} (sudah laku ${oldItem.qtySold} & retur ${oldItem.qtyReturned}).`
+        );
+      }
+    }
+
+    if (qty <= 0) continue;
+
+    const preservedSold =
+      oldItem && oldItem.productId === prod.id && (oldItem.baseQtyMultiplier || 1) === mult
+        ? oldItem.qtySold
+        : 0;
+    const preservedReturned =
+      oldItem && oldItem.productId === prod.id && (oldItem.baseQtyMultiplier || 1) === mult
+        ? oldItem.qtyReturned
+        : 0;
+
+    resolvedItems.push({
+      id: oldItem ? oldItem.id : genId('kni'),
+      productId: prod.id,
+      sku: prod.sku,
+      name: prod.name,
+      unit: cleanStr(raw.unit || prod.unit || 'PCS', 24).toUpperCase(),
+      baseQtyMultiplier: mult,
+      qtyConsigned: qty,
+      qtySold: preservedSold,
+      qtyReturned: preservedReturned,
+      qtyRemaining: Math.max(0, qty - preservedSold - preservedReturned),
+      unitPrice,
+      costPrice:
+        oldItem && oldItem.productId === prod.id
+          ? oldItem.costPrice
+          : prod.costPrice || 0,
+      soldAmount: Math.round(preservedSold * unitPrice),
+    });
+  }
+
+  if (resolvedItems.length === 0) {
+    throw new Error('Jumlah barang yang dititipkan harus lebih dari 0.');
+  }
+
+  // Compute exact stock held out per (branchId, productId):
+  // heldBase = (qtyConsigned - qtyReturned) * baseQtyMultiplier
+  const makeBranchProdKey = (branchId: string, productId: string) => `${branchId}::${productId}`;
+  const oldHeldMap = new Map<string, { branchId: string; productId: string; baseQty: number }>();
+  for (const oldItem of record.items) {
+    const heldBase = Math.max(
+      0,
+      Math.round((oldItem.qtyConsigned - oldItem.qtyReturned) * (oldItem.baseQtyMultiplier || 1))
+    );
+    if (heldBase <= 0) continue;
+    const k = makeBranchProdKey(prevBranch.id, oldItem.productId);
+    const cur = oldHeldMap.get(k);
+    if (cur) cur.baseQty += heldBase;
+    else oldHeldMap.set(k, { branchId: prevBranch.id, productId: oldItem.productId, baseQty: heldBase });
+  }
+
+  const newHeldMap = new Map<string, { branchId: string; productId: string; baseQty: number }>();
+  for (const nextItem of resolvedItems) {
+    const heldBase = Math.max(
+      0,
+      Math.round((nextItem.qtyConsigned - nextItem.qtyReturned) * (nextItem.baseQtyMultiplier || 1))
+    );
+    if (heldBase <= 0) continue;
+    const k = makeBranchProdKey(nextBranch.id, nextItem.productId);
+    const cur = newHeldMap.get(k);
+    if (cur) cur.baseQty += heldBase;
+    else newHeldMap.set(k, { branchId: nextBranch.id, productId: nextItem.productId, baseQty: heldBase });
+  }
+
+  const allKeys = new Set<string>([...oldHeldMap.keys(), ...newHeldMap.keys()]);
+  const deltas: Array<{ branch: BranchRecord; prod: Product; deltaOut: number }> = [];
+
+  for (const key of allKeys) {
+    const oldEntry = oldHeldMap.get(key);
+    const newEntry = newHeldMap.get(key);
+    const branchId = newEntry?.branchId || oldEntry?.branchId || nextBranch.id;
+    const productId = newEntry?.productId || oldEntry?.productId || '';
+    const deltaOut = (newEntry?.baseQty || 0) - (oldEntry?.baseQty || 0);
+    if (deltaOut === 0) continue;
+
+    const prod = db.products.find((p) => p.id === productId);
+    if (!prod) continue;
+    const targetBranch = db.branches.find((b) => b.id === branchId) || nextBranch;
+
+    if (deltaOut > 0) {
+      const avail = getBranchStock(db, prod, targetBranch.id);
+      if (avail < deltaOut) {
+        throw new Error(
+          `Stok "${prod.name}" di cabang ${targetBranch.name} tidak mencukupi untuk penambahan ${deltaOut} ${prod.unit} (tersedia ${avail} ${prod.unit}).`
+        );
+      }
+    }
+
+    deltas.push({ branch: targetBranch, prod, deltaOut });
+  }
+
+  const now = new Date().toISOString();
+
+  // Apply stock deltas and record stock mutation logs
+  for (const { branch: targetBranch, prod, deltaOut } of deltas) {
+    const prevStock = getBranchStock(db, prod, targetBranch.id);
+    const nextStock = Math.max(0, prevStock - deltaOut);
+    setBranchStock(db, prod, targetBranch.id, nextStock);
+    prod.updatedAt = now;
+
+    if (deltaOut > 0) {
+      db.stockLogs.unshift({
+        id: genId('slg'),
+        branchId: targetBranch.id,
+        branchName: targetBranch.name,
+        productId: prod.id,
+        productName: prod.name,
+        type: 'consignment_out',
+        quantityChange: -deltaOut,
+        stockBefore: prevStock,
+        stockAfter: nextStock,
+        reason: `Edit konsinyasi (tambah/ganti barang titipan) — ${partnerStoreName} via Sales ${salesName}`,
+        referenceId: record.consignmentNumber,
+        actorId: user.id,
+        actorName: user.displayName,
+        createdAt: now,
+      });
+    } else {
+      const restored = Math.abs(deltaOut);
+      db.stockLogs.unshift({
+        id: genId('slg'),
+        branchId: targetBranch.id,
+        branchName: targetBranch.name,
+        productId: prod.id,
+        productName: prod.name,
+        type: 'consignment_return',
+        quantityChange: restored,
+        stockBefore: prevStock,
+        stockAfter: nextStock,
+        reason: `Edit konsinyasi (kurangi/ganti barang kembali ke stok) — ${partnerStoreName} via Sales ${salesName}`,
+        referenceId: record.consignmentNumber,
+        actorId: user.id,
+        actorName: user.displayName,
+        createdAt: now,
+      });
+    }
+  }
+
+  record.branchId = nextBranch.id;
+  record.branchName = nextBranch.name;
+  record.consignmentDate = cleanStr(payload.consignmentDate, 20) || record.consignmentDate;
+  record.dueDate = cleanStr(payload.dueDate || '', 20) || undefined;
+  record.partnerStoreName = partnerStoreName;
+  record.partnerPhone = cleanStr(payload.partnerPhone || '', 40);
+  record.partnerAddress = cleanStr(payload.partnerAddress || '', 220);
+  record.partnerMemberId = cleanStr(payload.partnerMemberId || '', 60) || undefined;
+  record.salesName = salesName;
+  record.commissionPercent = Math.max(0, Math.min(100, Number(payload.commissionPercent) || 0));
+  record.notes = cleanStr(payload.notes || '', 300);
+  record.items = resolvedItems;
+  record.updatedAt = now;
+
+  recalcConsignmentTotals(record);
+
+  recordAuditLog(
+    db,
+    user,
+    'sales',
+    'Edit Titipan Konsinyasi',
+    `Mengubah nota konsinyasi ${record.consignmentNumber} (${partnerStoreName}, Sales ${salesName} — total ${record.totalConsignedQty} item)`,
+    { targetId: record.id, branch: nextBranch }
   );
   await persistDb(db);
   return { consignment: record };

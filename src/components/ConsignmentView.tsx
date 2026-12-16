@@ -5,10 +5,12 @@ import {
   ChevronDown,
   ChevronRight,
   ClipboardCheck,
+  Edit3,
   FileText,
   Package,
   Plus,
   Printer,
+  RefreshCw,
   RotateCcw,
   Search,
   Store,
@@ -35,6 +37,7 @@ import {
   createConsignmentApi,
   deleteConsignmentApi,
   settleConsignmentVisitApi,
+  updateConsignmentApi,
   voidConsignmentApi,
 } from '../lib/apiClient';
 import { exportConsignmentPdf } from '../lib/consignmentPdf';
@@ -63,10 +66,13 @@ interface ConsignmentViewProps {
 
 interface DraftConsignItem {
   id: string;
+  existingItemId?: string;
   productId: string;
   sku: string;
   name: string;
   qty: number;
+  qtySold?: number;
+  qtyReturned?: number;
   unit: string;
   baseQtyMultiplier: number;
   unitPrice: number;
@@ -135,8 +141,9 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
   const [confirmDeleteRecord, setConfirmDeleteRecord] = useState<ConsignmentRecord | null>(null);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Create Drop Modal State
+  // Create / Edit Drop Modal State
   const [createOpen, setCreateOpen] = useState(false);
+  const [editingRecord, setEditingRecord] = useState<ConsignmentRecord | null>(null);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [formBranchId, setFormBranchId] = useState(activeBranch.id);
@@ -152,6 +159,8 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
   const [formItems, setFormItems] = useState<DraftConsignItem[]>([]);
   const [productQuery, setProductQuery] = useState('');
   const [productPickerOpen, setProductPickerOpen] = useState(false);
+  const [swappingRowId, setSwappingRowId] = useState<string | null>(null);
+  const [swapQuery, setSwapQuery] = useState('');
 
   // Visit / Return / Settlement Modal State
   const [visitTarget, setVisitTarget] = useState<ConsignmentRecord | null>(null);
@@ -434,6 +443,40 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
       .slice(0, 14);
   }, [activeProducts, productQuery]);
 
+  const swapMatchedProducts = useMemo(() => {
+    const q = swapQuery.trim().toLowerCase();
+    if (!q) return activeProducts.slice(0, 12);
+    return activeProducts
+      .filter(
+        (p) =>
+          p.name.toLowerCase().includes(q) ||
+          p.sku.toLowerCase().includes(q) ||
+          p.barcode.toLowerCase().includes(q) ||
+          p.category.toLowerCase().includes(q)
+      )
+      .slice(0, 12);
+  }, [activeProducts, swapQuery]);
+
+  // Live stock projection maps for Create / Edit modal (accounting for stock already held by editingRecord)
+  const originalHeldByProduct = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!editingRecord || editingRecord.branchId !== formBranchId) return map;
+    for (const it of editingRecord.items) {
+      const held = Math.max(0, (it.qtyConsigned - it.qtyReturned) * (it.baseQtyMultiplier || 1));
+      map.set(it.productId, (map.get(it.productId) || 0) + held);
+    }
+    return map;
+  }, [editingRecord, formBranchId]);
+
+  const draftHeldByProduct = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const it of formItems) {
+      const held = Math.max(0, (Number(it.qty) - (it.qtyReturned || 0)) * (it.baseQtyMultiplier || 1));
+      map.set(it.productId, (map.get(it.productId) || 0) + held);
+    }
+    return map;
+  }, [formItems]);
+
   const createTotalQty = useMemo(
     () => formItems.reduce((sum, it) => sum + (Number(it.qty) || 0), 0),
     [formItems]
@@ -507,6 +550,7 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
   }) => {
     const today = new Date();
     const nextCheck = new Date(today.getTime() + 14 * 86400 * 1000);
+    setEditingRecord(null);
     setFormBranchId(activeBranch.id);
     setFormDate(today.toISOString().slice(0, 10));
     setFormDueDate(nextCheck.toISOString().slice(0, 10));
@@ -523,8 +567,71 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
     setFormItems([]);
     setProductQuery('');
     setProductPickerOpen(false);
+    setSwappingRowId(null);
+    setSwapQuery('');
     setCreateError(null);
     setCreateOpen(true);
+  };
+
+  const openEditModal = (rec: ConsignmentRecord) => {
+    setEditingRecord(rec);
+    setFormBranchId(rec.branchId || activeBranch.id);
+    setFormDate(rec.consignmentDate.slice(0, 10));
+    setFormDueDate(rec.dueDate ? rec.dueDate.slice(0, 10) : '');
+    setFormPartnerName(rec.partnerStoreName);
+    setFormPartnerPhone(rec.partnerPhone || '');
+    setFormPartnerAddress(rec.partnerAddress || '');
+    setFormPartnerMemberId(rec.partnerMemberId || '');
+    setFormSalesName(rec.salesName || '');
+    setFormCommissionPct(rec.commissionPercent || 0);
+    setFormNotes(rec.notes || '');
+    setFormItems(
+      rec.items.map((it) => ({
+        id: it.id,
+        existingItemId: it.id,
+        productId: it.productId,
+        sku: it.sku,
+        name: it.name,
+        qty: it.qtyConsigned,
+        qtySold: it.qtySold,
+        qtyReturned: it.qtyReturned,
+        unit: it.unit,
+        baseQtyMultiplier: it.baseQtyMultiplier || 1,
+        unitPrice: it.unitPrice,
+      }))
+    );
+    setProductQuery('');
+    setProductPickerOpen(false);
+    setSwappingRowId(null);
+    setSwapQuery('');
+    setCreateError(null);
+    setCreateOpen(true);
+  };
+
+  const swapItemProduct = (rowId: string, prod: Product) => {
+    const defaultPrice =
+      prod.priceWholesale > 0
+        ? prod.priceWholesale
+        : prod.priceGold > 0
+          ? prod.priceGold
+          : prod.priceRetail;
+    setFormItems((prev) =>
+      prev.map((row) =>
+        row.id === rowId
+          ? {
+              ...row,
+              productId: prod.id,
+              sku: prod.sku,
+              name: prod.name,
+              unit: (prod.unit || 'PCS').toUpperCase(),
+              baseQtyMultiplier: 1,
+              unitPrice: defaultPrice,
+            }
+          : row
+      )
+    );
+    setSwappingRowId(null);
+    setSwapQuery('');
   };
 
   const addProductToConsignment = (prod: Product) => {
@@ -562,36 +669,74 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
     setCreating(true);
     setCreateError(null);
     try {
-      const { consignment } = await createConsignmentApi({
-        branchId: isBranchLocked ? activeBranch.id : formBranchId,
-        consignmentDate: formDate,
-        dueDate: formDueDate || undefined,
-        partnerStoreName: formPartnerName.trim(),
-        partnerPhone: formPartnerPhone.trim(),
-        partnerAddress: formPartnerAddress.trim(),
-        partnerMemberId: formPartnerMemberId || undefined,
-        salesName: formSalesName.trim(),
-        commissionPercent: formCommissionPct,
-        notes: formNotes.trim(),
-        items: formItems.map((it) => ({
-          productId: it.productId,
-          qtyConsigned: it.qty,
-          unit: it.unit,
-          baseQtyMultiplier: it.baseQtyMultiplier,
-          unitPrice: it.unitPrice,
-        })),
-      });
+      const targetBranchId = isBranchLocked ? activeBranch.id : formBranchId;
+      let savedConsignment: ConsignmentRecord;
+
+      if (editingRecord) {
+        const { consignment } = await updateConsignmentApi(editingRecord.id, {
+          branchId: targetBranchId,
+          consignmentDate: formDate,
+          dueDate: formDueDate || undefined,
+          partnerStoreName: formPartnerName.trim(),
+          partnerPhone: formPartnerPhone.trim(),
+          partnerAddress: formPartnerAddress.trim(),
+          partnerMemberId: formPartnerMemberId || undefined,
+          salesName: formSalesName.trim(),
+          commissionPercent: formCommissionPct,
+          notes: formNotes.trim(),
+          items: formItems.map((it) => ({
+            id: it.existingItemId,
+            productId: it.productId,
+            qtyConsigned: it.qty,
+            unit: it.unit,
+            baseQtyMultiplier: it.baseQtyMultiplier,
+            unitPrice: it.unitPrice,
+          })),
+        });
+        savedConsignment = consignment;
+      } else {
+        const { consignment } = await createConsignmentApi({
+          branchId: targetBranchId,
+          consignmentDate: formDate,
+          dueDate: formDueDate || undefined,
+          partnerStoreName: formPartnerName.trim(),
+          partnerPhone: formPartnerPhone.trim(),
+          partnerAddress: formPartnerAddress.trim(),
+          partnerMemberId: formPartnerMemberId || undefined,
+          salesName: formSalesName.trim(),
+          commissionPercent: formCommissionPct,
+          notes: formNotes.trim(),
+          items: formItems.map((it) => ({
+            productId: it.productId,
+            qtyConsigned: it.qty,
+            unit: it.unit,
+            baseQtyMultiplier: it.baseQtyMultiplier,
+            unitPrice: it.unitPrice,
+          })),
+        });
+        savedConsignment = consignment;
+      }
+
       await onRefreshState();
       setCreateOpen(false);
+      setEditingRecord(null);
       setNotice({
         type: 'ok',
-        text: `Titipan ${consignment.consignmentNumber} ke ${consignment.partnerStoreName} (Sales: ${consignment.salesName}) disimpan & stok cabang otomatis terpotong.`,
+        text: editingRecord
+          ? `Nota konsinyasi ${savedConsignment.consignmentNumber} (${savedConsignment.partnerStoreName}) diperbarui & selisih stok cabang otomatis disesuaikan.`
+          : `Titipan ${savedConsignment.consignmentNumber} ke ${savedConsignment.partnerStoreName} (Sales: ${savedConsignment.salesName}) disimpan & stok cabang otomatis terpotong.`,
       });
       if (printAfterSave) {
-        exportConsignmentPdf(store, consignment, 'delivery');
+        exportConsignmentPdf(store, savedConsignment, 'delivery');
       }
     } catch (err) {
-      setCreateError(err instanceof Error ? err.message : 'Gagal menyimpan titipan konsinyasi.');
+      setCreateError(
+        err instanceof Error
+          ? err.message
+          : editingRecord
+            ? 'Gagal memperbarui nota konsinyasi.'
+            : 'Gagal menyimpan titipan konsinyasi.'
+      );
     } finally {
       setCreating(false);
     }
@@ -1277,6 +1422,16 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                                       Cek / Retur
                                     </button>
                                   )}
+                                  {canManage && rec.status !== 'voided' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditModal(rec)}
+                                      className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                      title="Edit nota konsinyasi (ubah qty / ganti barang / info)"
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => exportConsignmentPdf(store, rec, 'delivery')}
@@ -1555,6 +1710,16 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                                       Cek / Retur
                                     </button>
                                   )}
+                                  {canManage && rec.status !== 'voided' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditModal(rec)}
+                                      className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                      title="Edit nota konsinyasi (ubah qty / ganti barang / info)"
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => exportConsignmentPdf(store, rec, 'settlement')}
@@ -1744,6 +1909,16 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                               <span>Cek / Retur</span>
                             </button>
                           )}
+                          {canManage && rec.status !== 'voided' && (
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(rec)}
+                              className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                              title="Edit nota konsinyasi (ubah qty / ganti barang / info)"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => exportConsignmentPdf(store, rec, 'delivery')}
@@ -1806,15 +1981,22 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
             <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
               <div>
                 <h2 className="text-base font-bold text-zinc-900 dark:text-zinc-100">
-                  Buat Surat Titip Barang Konsinyasi (Drop Sales)
+                  {editingRecord
+                    ? `Edit Nota Konsinyasi — ${editingRecord.consignmentNumber}`
+                    : 'Buat Surat Titip Barang Konsinyasi (Drop Sales)'}
                 </h2>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-                  Pilih barang dari Master Data. Begitu disimpan, stok cabang otomatis keluar sebagai titipan konsinyasi.
+                  {editingRecord
+                    ? 'Ubah jumlah titipan, ganti barang, atau tambah barang baru. Selisih stok cabang otomatis disesuaikan & tercatat di Mutasi Stok.'
+                    : 'Pilih barang dari Master Data. Begitu disimpan, stok cabang otomatis keluar sebagai titipan konsinyasi.'}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setCreateOpen(false)}
+                onClick={() => {
+                  setCreateOpen(false);
+                  setEditingRecord(null);
+                }}
                 className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -2063,17 +2245,43 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                         {formItems.map((item, idx) => {
                           const prod = products.find((p) => p.id === item.productId);
                           const avail = prod ? getProductBranchStock(prod, formBranchId) : 0;
-                          const needed = item.qty * item.baseQtyMultiplier;
-                          const projected = avail - needed;
-                          const insufficient = needed > avail;
+                          const origHeld = originalHeldByProduct.get(item.productId) || 0;
+                          const totalNewHeld = draftHeldByProduct.get(item.productId) || 0;
+                          const projected = avail + origHeld - totalNewHeld;
+                          const insufficient = projected < 0;
+                          const minLockedQty = (item.qtySold || 0) + (item.qtyReturned || 0);
+                          const isLockedProduct = minLockedQty > 0;
+                          const isSwapping = swappingRowId === item.id;
+
                           return (
                             <tr key={item.id}>
-                              <td className="py-2 px-2.5 text-center font-mono text-zinc-500">
+                              <td className="py-2 px-2.5 text-center font-mono text-zinc-500 align-top">
                                 {idx + 1}
                               </td>
-                              <td className="py-2 px-2">
-                                <div className="font-semibold text-zinc-900 dark:text-zinc-100">
-                                  {item.name}
+                              <td className="py-2 px-2 align-top">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                                    {item.name}
+                                  </span>
+                                  {!isLockedProduct && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (isSwapping) {
+                                          setSwappingRowId(null);
+                                          setSwapQuery('');
+                                        } else {
+                                          setSwappingRowId(item.id);
+                                          setSwapQuery('');
+                                        }
+                                      }}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold border border-zinc-200 dark:border-zinc-700 text-brand-700 dark:text-brand-400 hover:bg-brand-50 dark:hover:bg-brand-950/40 cursor-pointer"
+                                      title="Ganti dengan barang lain dari Master Data"
+                                    >
+                                      <RefreshCw className="w-2.5 h-2.5" />
+                                      {isSwapping ? 'Batal Ganti' : 'Ganti Barang'}
+                                    </button>
+                                  )}
                                 </div>
                                 <div
                                   className={`text-[10px] font-mono flex items-center gap-1 mt-0.5 ${
@@ -2084,31 +2292,88 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                                 >
                                   <Package className="w-3 h-3 text-brand-600 shrink-0" />
                                   <span>
-                                    {item.sku} · Stok: {formatNumber(avail)} → Sisa:{' '}
+                                    {item.sku} · Stok saat ini: {formatNumber(avail)} → Setelah{' '}
+                                    {editingRecord ? 'edit' : 'titip'}:{' '}
                                     {formatNumber(projected)} {prod?.unit || item.unit}
                                     {insufficient ? ' (Stok tidak cukup!)' : ''}
                                   </span>
                                 </div>
+                                {isLockedProduct && (
+                                  <div className="text-[10px] text-amber-700 dark:text-amber-400 mt-0.5">
+                                    Sudah tercatat laku {formatNumber(item.qtySold || 0)} &amp; retur{' '}
+                                    {formatNumber(item.qtyReturned || 0)} (Qty min.{' '}
+                                    {formatNumber(minLockedQty)} {item.unit})
+                                  </div>
+                                )}
+                                {isSwapping && (
+                                  <div className="mt-2 rounded-lg border border-brand-200 dark:border-brand-800 bg-zinc-50 dark:bg-zinc-900/80 p-2 space-y-1.5">
+                                    <input
+                                      type="text"
+                                      autoFocus
+                                      value={swapQuery}
+                                      onChange={(e) => setSwapQuery(e.target.value)}
+                                      placeholder="Ketik nama barang / SKU pengganti..."
+                                      className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-700 rounded-md focus:outline-none focus:border-brand-600"
+                                    />
+                                    <div className="max-h-40 overflow-y-auto divide-y divide-zinc-100 dark:divide-zinc-800 rounded-md border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#121620]">
+                                      {swapMatchedProducts.length === 0 ? (
+                                        <div className="px-2.5 py-2 text-[11px] text-zinc-500">
+                                          Barang tidak ditemukan.
+                                        </div>
+                                      ) : (
+                                        swapMatchedProducts.map((p) => {
+                                          const st = getProductBranchStock(p, formBranchId);
+                                          const pr =
+                                            p.priceWholesale > 0
+                                              ? p.priceWholesale
+                                              : p.priceGold > 0
+                                                ? p.priceGold
+                                                : p.priceRetail;
+                                          return (
+                                            <button
+                                              key={p.id}
+                                              type="button"
+                                              onClick={() => swapItemProduct(item.id, p)}
+                                              className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800 flex items-center justify-between gap-2 cursor-pointer"
+                                            >
+                                              <div className="min-w-0">
+                                                <div className="text-[11px] font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                                                  {p.name}
+                                                </div>
+                                                <div className="text-[10px] font-mono text-zinc-500">
+                                                  {p.sku} · Stok {formatNumber(st)} {p.unit}
+                                                </div>
+                                              </div>
+                                              <div className="text-[11px] font-mono font-semibold text-brand-700 dark:text-brand-400 shrink-0">
+                                                {formatRupiah(pr)}
+                                              </div>
+                                            </button>
+                                          );
+                                        })
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
                               </td>
-                              <td className="py-1.5 px-2">
+                              <td className="py-1.5 px-2 align-top">
                                 <input
                                   type="number"
-                                  min={1}
+                                  min={Math.max(1, minLockedQty)}
                                   value={item.qty}
-                                  onChange={(e) =>
+                                  onChange={(e) => {
+                                    const minAllowed = Math.max(1, minLockedQty);
+                                    const val = Math.max(minAllowed, Number(e.target.value) || minAllowed);
                                     setFormItems((prev) =>
                                       prev.map((row) =>
-                                        row.id === item.id
-                                          ? { ...row, qty: Math.max(1, Number(e.target.value) || 1) }
-                                          : row
+                                        row.id === item.id ? { ...row, qty: val } : row
                                       )
-                                    )
-                                  }
+                                    );
+                                  }}
                                   className="w-full px-2 py-1.5 text-center font-mono tabular-nums text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg"
                                 />
                               </td>
-                              <td className="py-1.5 px-2">
-                                {prod && prod.packUnit && (prod.packConversion || 0) > 1 ? (
+                              <td className="py-1.5 px-2 align-top">
+                                {!isLockedProduct && prod && prod.packUnit && (prod.packConversion || 0) > 1 ? (
                                   <select
                                     value={item.baseQtyMultiplier > 1 ? 'pack' : 'base'}
                                     onChange={(e) => {
@@ -2144,12 +2409,12 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                                     </option>
                                   </select>
                                 ) : (
-                                  <span className="font-mono text-zinc-600 dark:text-zinc-300 px-1">
+                                  <span className="font-mono text-zinc-600 dark:text-zinc-300 px-1 inline-block pt-1.5">
                                     {item.unit}
                                   </span>
                                 )}
                               </td>
-                              <td className="py-1.5 px-2">
+                              <td className="py-1.5 px-2 align-top">
                                 <input
                                   type="number"
                                   min={0}
@@ -2169,19 +2434,30 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                                   className="w-full px-2 py-1.5 text-right font-mono tabular-nums text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg"
                                 />
                               </td>
-                              <td className="py-2 px-2 text-right font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                              <td className="py-2 px-2 text-right font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100 align-top">
                                 {formatNumber(item.qty * item.unitPrice)}
                               </td>
-                              <td className="py-1.5 px-2 text-center">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setFormItems((prev) => prev.filter((r) => r.id !== item.id))
-                                  }
-                                  className="p-1 text-zinc-400 hover:text-rose-600 cursor-pointer"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
+                              <td className="py-1.5 px-2 text-center align-top">
+                                {!isLockedProduct ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (swappingRowId === item.id) setSwappingRowId(null);
+                                      setFormItems((prev) => prev.filter((r) => r.id !== item.id));
+                                    }}
+                                    className="p-1 text-zinc-400 hover:text-rose-600 cursor-pointer"
+                                    title="Hapus baris barang"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                ) : (
+                                  <span
+                                    className="inline-block text-[10px] text-zinc-400 pt-1"
+                                    title="Barang sudah ada transaksi laku/retur sehingga tidak bisa dihapus"
+                                  >
+                                    —
+                                  </span>
+                                )}
                               </td>
                             </tr>
                           );
@@ -2208,7 +2484,10 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
             <div className="px-5 py-3.5 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setCreateOpen(false)}
+                onClick={() => {
+                  setCreateOpen(false);
+                  setEditingRecord(null);
+                }}
                 className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
               >
                 Batal
@@ -2220,7 +2499,11 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold hover:opacity-90 disabled:opacity-60 cursor-pointer"
               >
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                {creating ? 'Menyimpan...' : 'Simpan & Potong Stok'}
+                {creating
+                  ? 'Menyimpan...'
+                  : editingRecord
+                    ? 'Simpan Perubahan & Sesuaikan Stok'
+                    : 'Simpan & Potong Stok'}
               </button>
               <button
                 type="button"
@@ -2229,7 +2512,7 @@ export const ConsignmentView: React.FC<ConsignmentViewProps> = ({
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand-700 hover:bg-brand-800 text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
               >
                 <Printer className="w-3.5 h-3.5" />
-                Simpan &amp; Cetak Surat Titip
+                {editingRecord ? 'Simpan & Cetak Ulang Surat Titip' : 'Simpan & Cetak Surat Titip'}
               </button>
             </div>
           </div>

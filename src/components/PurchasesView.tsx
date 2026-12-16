@@ -1,13 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Building2,
   CheckCircle2,
+  Download,
+  Edit3,
   Eye,
   FileText,
   PackagePlus,
   Plus,
   Search,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -20,8 +24,22 @@ import {
   getProductBranchStock,
 } from '../types/pos';
 import { formatDateTime, formatNumber, formatRupiah } from '../lib/pricing';
-import { createDistributorPurchaseApi, markPurchasePaidApi } from '../lib/apiClient';
+import {
+  bulkDeleteDistributorPurchasesApi,
+  createDistributorPurchaseApi,
+  deleteDistributorPurchaseApi,
+  markPurchasePaidApi,
+  updateDistributorPurchaseApi,
+} from '../lib/apiClient';
 import { exportDistributorsReportPdf, exportPurchaseInvoicePdf } from '../lib/pdfReports';
+import { downloadPurchaseExcelTemplate } from '../lib/purchaseExcel';
+import { PurchaseExcelImportModal } from './PurchaseExcelImportModal';
+import {
+  BulkDeleteConfirmModal,
+  BulkSelectionBar,
+  DEFAULT_PAGE_SIZE,
+  TablePagination,
+} from './TablePagination';
 
 interface PurchasesViewProps {
   store: StoreConfig;
@@ -80,14 +98,26 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
   const [productSearch, setProductSearch] = useState('');
   const [onlyDistributorProducts, setOnlyDistributorProducts] = useState(false);
   const [lines, setLines] = useState<PurchaseLineDraft[]>([]);
+  const [editingPurchase, setEditingPurchase] = useState<DistributorPurchase | null>(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [lastCreated, setLastCreated] = useState<DistributorPurchase | null>(null);
+  const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [downloadingTpl, setDownloadingTpl] = useState(false);
 
   // History state
   const [historySearch, setHistorySearch] = useState('');
   const [historyDistFilter, setHistoryDistFilter] = useState('all');
   const [historyStatusFilter, setHistoryStatusFilter] = useState<'all' | 'paid' | 'unpaid'>('all');
+  const [historyPage, setHistoryPage] = useState(1);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [confirmDeletePurchase, setConfirmDeletePurchase] = useState<DistributorPurchase | null>(
+    null
+  );
+  const [deletingSingle, setDeletingSingle] = useState(false);
   const [detailPurchase, setDetailPurchase] = useState<DistributorPurchase | null>(null);
   const [payingId, setPayingId] = useState<string | null>(null);
 
@@ -204,6 +234,60 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
     setLines((prev) => prev.filter((l) => l.productId !== productId));
   };
 
+  const resetPurchaseForm = () => {
+    setEditingPurchase(null);
+    setDistributorId('');
+    setInvoiceNumber('');
+    setPaymentMethod('cash');
+    setDueDate('');
+    setDiscountAmount(0);
+    setNotes('');
+    setLines([]);
+    setFormError(null);
+  };
+
+  const startEditPurchase = (po: DistributorPurchase) => {
+    setDetailPurchase(null);
+    setEditingPurchase(po);
+    setDistributorId(po.distributorId);
+    setInvoiceNumber(po.invoiceNumber);
+    setPaymentMethod(po.paymentMethod || 'cash');
+    setDueDate(po.dueDate || '');
+    setDiscountAmount(po.discountAmount || 0);
+    setNotes(po.notes || '');
+    setLines(
+      po.items.map((it) => {
+        const prod = products.find((p) => p.id === it.productId);
+        const hasPack = Boolean(prod?.packUnit && (prod.packConversion || 1) > 1);
+        const packConv = hasPack ? prod?.packConversion || 1 : 1;
+        return {
+          productId: it.productId,
+          sku: it.sku,
+          productName: it.productName,
+          unit: prod?.unit || it.unit || 'PCS',
+          packUnit: prod?.packUnit || '',
+          packConversion: packConv,
+          buyMode: 'base',
+          currentStock: prod ? getProductBranchStock(prod, po.branchId || activeBranch.id) : 0,
+          qty: it.qty,
+          unitCost: it.unitCost,
+        };
+      })
+    );
+    setLastCreated(null);
+    setFormError(null);
+    setActiveTab('new');
+  };
+
+  const originalEditQtyByProduct = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!editingPurchase) return map;
+    for (const it of editingPurchase.items) {
+      map.set(it.productId, (map.get(it.productId) || 0) + it.qty);
+    }
+    return map;
+  }, [editingPurchase]);
+
   const handleSubmitPurchase = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canAdjustStock) return;
@@ -220,32 +304,60 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
     setSaving(true);
     setFormError(null);
     try {
-      const res = await createDistributorPurchaseApi({
-        branchId: activeBranch.id,
-        distributorId,
-        invoiceNumber: invoiceNumber.trim(),
-        updateCostPrice: canSeeCost && updateCostPrice,
-        paymentMethod,
-        dueDate: paymentMethod === 'credit' ? dueDate : '',
-        discountAmount: safeDiscount,
-        notes: notes.trim(),
-        items: validLines.map((l) => {
-          const mult = l.buyMode === 'pack' ? l.packConversion : 1;
-          return {
-            productId: l.productId,
-            qty: Math.round(l.qty) * mult,
-            unitCost: Math.round(l.unitCost / mult),
-          };
-        }),
+      const normalizedItems = validLines.map((l) => {
+        const mult = l.buyMode === 'pack' ? l.packConversion : 1;
+        return {
+          productId: l.productId,
+          qty: Math.round(l.qty) * mult,
+          unitCost: Math.round(l.unitCost / mult),
+        };
       });
-      setLastCreated(res.purchase);
-      setLines([]);
-      setInvoiceNumber('');
-      setDiscountAmount(0);
-      setNotes('');
+
+      if (editingPurchase) {
+        const res = await updateDistributorPurchaseApi(editingPurchase.id, {
+          branchId: editingPurchase.branchId || activeBranch.id,
+          distributorId,
+          invoiceNumber: invoiceNumber.trim(),
+          updateCostPrice: canSeeCost && updateCostPrice,
+          paymentMethod,
+          dueDate: paymentMethod === 'credit' ? dueDate : '',
+          discountAmount: safeDiscount,
+          notes: notes.trim(),
+          items: normalizedItems,
+        });
+        setLastCreated(res.purchase);
+        setNotice({
+          type: 'ok',
+          text: `Faktur pembelian ${res.purchase.invoiceNumber} diperbarui & selisih stok cabang otomatis disesuaikan.`,
+        });
+        resetPurchaseForm();
+      } else {
+        const res = await createDistributorPurchaseApi({
+          branchId: activeBranch.id,
+          distributorId,
+          invoiceNumber: invoiceNumber.trim(),
+          updateCostPrice: canSeeCost && updateCostPrice,
+          paymentMethod,
+          dueDate: paymentMethod === 'credit' ? dueDate : '',
+          discountAmount: safeDiscount,
+          notes: notes.trim(),
+          items: normalizedItems,
+        });
+        setLastCreated(res.purchase);
+        setLines([]);
+        setInvoiceNumber('');
+        setDiscountAmount(0);
+        setNotes('');
+      }
       await onRefreshState();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Gagal menyimpan transaksi pembelian.');
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : editingPurchase
+            ? 'Gagal memperbarui faktur pembelian.'
+            : 'Gagal menyimpan transaksi pembelian.'
+      );
     } finally {
       setSaving(false);
     }
@@ -263,6 +375,76 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
       setFormError(err instanceof Error ? err.message : 'Gagal melunasi faktur pembelian.');
     } finally {
       setPayingId(null);
+    }
+  };
+
+  const handleDeleteSinglePurchase = async () => {
+    if (!confirmDeletePurchase) return;
+    setDeletingSingle(true);
+    try {
+      const inv = confirmDeletePurchase.invoiceNumber;
+      await deleteDistributorPurchaseApi(confirmDeletePurchase.id);
+      if (detailPurchase?.id === confirmDeletePurchase.id) setDetailPurchase(null);
+      if (editingPurchase?.id === confirmDeletePurchase.id) resetPurchaseForm();
+      setConfirmDeletePurchase(null);
+      await onRefreshState();
+      setNotice({
+        type: 'ok',
+        text: `Faktur pembelian ${inv} dihapus & stok masuk terkait telah dikoreksi.`,
+      });
+    } catch (err) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus faktur pembelian.',
+      });
+      setConfirmDeletePurchase(null);
+    } finally {
+      setDeletingSingle(false);
+    }
+  };
+
+  const handleBulkDeletePurchases = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkDeleting(true);
+    try {
+      const res = await bulkDeleteDistributorPurchasesApi(selectedIds);
+      if (editingPurchase && selectedIds.includes(editingPurchase.id)) {
+        resetPurchaseForm();
+      }
+      setSelectedIds([]);
+      setBulkConfirmOpen(false);
+      await onRefreshState();
+      setNotice({
+        type: 'ok',
+        text: `${formatNumber(res.deletedCount)} faktur pembelian dihapus & stok cabang telah dikoreksi.`,
+      });
+    } catch (err) {
+      setBulkConfirmOpen(false);
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus faktur pembelian terpilih.',
+      });
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
+  const handleDownloadTemplate = async () => {
+    setDownloadingTpl(true);
+    setNotice(null);
+    try {
+      await downloadPurchaseExcelTemplate(products, distributors);
+      setNotice({
+        type: 'ok',
+        text: 'Template Excel pembelian (Template_Import_Pembelian.xlsx) berhasil diunduh beserta daftar SKU Master Data & Distributor.',
+      });
+    } catch (err) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal membuat file template Excel.',
+      });
+    } finally {
+      setDownloadingTpl(false);
     }
   };
 
@@ -284,6 +466,44 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
     });
   }, [purchases, historySearch, historyDistFilter, historyStatusFilter]);
 
+  useEffect(() => {
+    setHistoryPage(1);
+  }, [historySearch, historyDistFilter, historyStatusFilter]);
+
+  useEffect(() => {
+    const valid = new Set(purchases.map((p) => p.id));
+    setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
+  }, [purchases]);
+
+  const totalHistoryPages = Math.max(1, Math.ceil(filteredHistory.length / DEFAULT_PAGE_SIZE));
+  const safeHistoryPage = Math.min(historyPage, totalHistoryPages);
+  const paginatedHistory = useMemo(() => {
+    const start = (safeHistoryPage - 1) * DEFAULT_PAGE_SIZE;
+    return filteredHistory.slice(start, start + DEFAULT_PAGE_SIZE);
+  }, [filteredHistory, safeHistoryPage]);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allOnPageSelected =
+    paginatedHistory.length > 0 && paginatedHistory.every((p) => selectedSet.has(p.id));
+  const someOnPageSelected =
+    !allOnPageSelected && paginatedHistory.some((p) => selectedSet.has(p.id));
+
+  const toggleSelectPurchase = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSelectPage = () => {
+    const pageIds = paginatedHistory.map((p) => p.id);
+    if (allOnPageSelected) {
+      const pageSet = new Set(pageIds);
+      setSelectedIds((prev) => prev.filter((id) => !pageSet.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...pageIds])));
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -304,19 +524,19 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('new')}
-            className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-sm font-medium whitespace-nowrap transition-colors ${
+            className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-sm font-medium whitespace-nowrap transition-colors cursor-pointer ${
               activeTab === 'new'
                 ? 'border-brand-700 bg-brand-700 text-white'
                 : 'border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
             }`}
           >
             <PackagePlus className="h-4 w-4" />
-            Input Pembelian Baru
+            {editingPurchase ? `Edit: ${editingPurchase.invoiceNumber}` : 'Input Pembelian Baru'}
           </button>
           <button
             type="button"
             onClick={() => setActiveTab('history')}
-            className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-sm font-medium whitespace-nowrap transition-colors ${
+            className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-sm font-medium whitespace-nowrap transition-colors cursor-pointer ${
               activeTab === 'history'
                 ? 'border-brand-700 bg-brand-700 text-white'
                 : 'border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
@@ -324,6 +544,28 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
           >
             Riwayat &amp; Hutang ({purchases.length})
           </button>
+          {canAdjustStock && (
+            <>
+              <button
+                type="button"
+                disabled={downloadingTpl}
+                onClick={handleDownloadTemplate}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-3 py-2 text-sm font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer disabled:opacity-50"
+                title="Unduh template Excel (.xlsx) pembelian lengkap dengan daftar SKU Master Data"
+              >
+                <Download className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
+                {downloadingTpl ? 'Menyiapkan...' : 'Template Excel'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 px-3.5 py-2 text-sm font-semibold text-emerald-800 dark:text-emerald-300 whitespace-nowrap hover:bg-emerald-100 dark:hover:bg-emerald-950/70 cursor-pointer"
+              >
+                <Upload className="h-4 w-4" />
+                Import Excel
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={() =>
@@ -334,13 +576,32 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                 purchases,
               })
             }
-            className="inline-flex items-center gap-2 rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-3.5 py-2 text-sm font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap hover:bg-zinc-50 dark:hover:bg-zinc-800/50"
+            className="inline-flex items-center gap-2 rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-3.5 py-2 text-sm font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer"
           >
             <FileText className="h-4 w-4 text-brand-700 dark:text-brand-500" />
             Laporan PDF
           </button>
         </div>
       </div>
+
+      {notice && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs sm:text-sm ${
+            notice.type === 'ok'
+              ? 'border-brand-200 dark:border-brand-800 bg-brand-50 dark:bg-brand-900/30 text-brand-800 dark:text-brand-200'
+              : 'border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+          }`}
+        >
+          <span>{notice.text}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -422,6 +683,28 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                   <X className="h-4 w-4" />
                 </button>
               </div>
+            </div>
+          )}
+
+          {editingPurchase && (
+            <div className="flex flex-col gap-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-2.5">
+                <Edit3 className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
+                <div className="text-xs sm:text-sm text-amber-900 dark:text-amber-200">
+                  <strong>Sedang Mengedit Faktur {editingPurchase.invoiceNumber}</strong> (
+                  {editingPurchase.distributorName}). Anda dapat menambah/mengurangi qty, mengganti
+                  barang, atau memperbarui harga beli — selisih stok cabang otomatis disesuaikan saat
+                  disimpan.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={resetPurchaseForm}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 whitespace-nowrap cursor-pointer self-start sm:self-auto"
+              >
+                <X className="h-3.5 w-3.5" />
+                Batal Edit
+              </button>
             </div>
           )}
 
@@ -648,21 +931,27 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                     ) : (
                       lines.map((line) => {
                         const liveProd = products.find((p) => p.id === line.productId);
+                        const branchIdForStock = editingPurchase?.branchId || activeBranch.id;
                         const liveBranchStock = liveProd
-                          ? getProductBranchStock(liveProd, activeBranch.id)
+                          ? getProductBranchStock(liveProd, branchIdForStock)
                           : line.currentStock;
                         const hasPack = Boolean(line.packUnit && line.packConversion > 1);
                         const mult = line.buyMode === 'pack' ? line.packConversion : 1;
                         const addedBaseQty = Math.round(line.qty) * mult;
+                        const prevEditQty = originalEditQtyByProduct.get(line.productId) || 0;
+                        const projectedStock = editingPurchase
+                          ? Math.max(0, liveBranchStock - prevEditQty + addedBaseQty)
+                          : liveBranchStock + addedBaseQty;
                         const baseUnitCost = Math.round(line.unitCost / mult);
                         return (
                           <tr key={line.productId}>
                             <td className="px-4 py-3">
                               <div className="font-semibold text-zinc-900 dark:text-zinc-100">{line.productName}</div>
                               <div className="font-mono text-xs text-zinc-500 dark:text-zinc-400">
-                                {line.sku} · Stok {activeBranch.code}: {liveBranchStock} →{' '}
+                                {line.sku} · Stok {editingPurchase?.branchName || activeBranch.code}:{' '}
+                                {liveBranchStock} →{' '}
                                 <span className="font-semibold text-brand-700 dark:text-brand-500">
-                                  {liveBranchStock + addedBaseQty} {line.unit}
+                                  {projectedStock} {line.unit}
                                 </span>
                                 {line.buyMode === 'pack' && (
                                   <span className="ml-1 text-zinc-500 dark:text-zinc-400">
@@ -787,14 +1076,29 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                     <span />
                   )}
 
-                  <button
-                    type="submit"
-                    disabled={saving || !canAdjustStock || lines.length === 0}
-                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-brand-700 px-5 py-2.5 text-sm font-semibold text-white whitespace-nowrap hover:bg-brand-800 disabled:opacity-50"
-                  >
-                    <PackagePlus className="h-4 w-4" />
-                    {saving ? 'Menyimpan...' : 'Simpan Pembelian & Tambah Stok'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {editingPurchase && (
+                      <button
+                        type="button"
+                        onClick={resetPurchaseForm}
+                        className="rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#121620] px-4 py-2.5 text-sm font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
+                      >
+                        Batal Edit
+                      </button>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={saving || !canAdjustStock || lines.length === 0}
+                      className="inline-flex items-center justify-center gap-2 rounded-lg bg-brand-700 px-5 py-2.5 text-sm font-semibold text-white whitespace-nowrap hover:bg-brand-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      <PackagePlus className="h-4 w-4" />
+                      {saving
+                        ? 'Menyimpan...'
+                        : editingPurchase
+                          ? 'Simpan Perubahan & Sesuaikan Stok'
+                          : 'Simpan Pembelian & Tambah Stok'}
+                    </button>
+                  </div>
                 </div>
               </div>
             </form>
@@ -849,10 +1153,37 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
             </span>
           </div>
 
+          {canAdjustStock && selectedIds.length > 0 && (
+            <BulkSelectionBar
+              selectedCount={selectedIds.length}
+              totalSelectableCount={filteredHistory.length}
+              allOnPageSelected={allOnPageSelected}
+              itemLabel="faktur pembelian"
+              onSelectAllFiltered={() => setSelectedIds(filteredHistory.map((p) => p.id))}
+              onClearSelection={() => setSelectedIds([])}
+              onRequestDelete={() => setBulkConfirmOpen(true)}
+              deleting={bulkDeleting}
+            />
+          )}
+
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[820px] border-collapse text-left text-sm">
+            <table className="w-full min-w-[900px] border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                  {canAdjustStock && (
+                    <th className="w-10 px-4 py-3 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allOnPageSelected}
+                        ref={(el) => {
+                          if (el) el.indeterminate = someOnPageSelected;
+                        }}
+                        onChange={toggleSelectPage}
+                        className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 cursor-pointer"
+                        title="Pilih semua faktur di halaman ini"
+                      />
+                    </th>
+                  )}
                   <th className="px-5 py-3">No. Faktur &amp; Waktu</th>
                   <th className="px-4 py-3">Distributor</th>
                   <th className="px-4 py-3">Ringkasan Barang</th>
@@ -862,18 +1193,37 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                {filteredHistory.length === 0 ? (
+                {paginatedHistory.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-5 py-10 text-center text-sm text-zinc-500 dark:text-zinc-400">
+                    <td
+                      colSpan={canAdjustStock ? 7 : 6}
+                      className="px-5 py-10 text-center text-sm text-zinc-500 dark:text-zinc-400"
+                    >
                       Belum ada riwayat faktur pembelian yang sesuai filter.
                     </td>
                   </tr>
                 ) : (
-                  filteredHistory.map((po) => {
+                  paginatedHistory.map((po) => {
                     const isUnpaid = po.paymentStatus === 'unpaid';
                     const payMethod = po.paymentMethod || 'cash';
+                    const isChecked = selectedSet.has(po.id);
                     return (
-                      <tr key={po.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
+                      <tr
+                        key={po.id}
+                        className={`hover:bg-zinc-50 dark:hover:bg-zinc-800/50 ${
+                          isChecked ? 'bg-brand-50/40 dark:bg-brand-950/20' : ''
+                        }`}
+                      >
+                        {canAdjustStock && (
+                          <td className="px-4 py-3.5 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleSelectPurchase(po.id)}
+                              className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-600 text-brand-700 cursor-pointer"
+                            />
+                          </td>
+                        )}
                         <td className="px-5 py-3.5">
                           <div className="font-mono text-xs font-bold text-zinc-900 dark:text-zinc-100">
                             {po.invoiceNumber}
@@ -910,22 +1260,33 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                         <td className="px-4 py-3.5 text-right font-mono text-sm font-bold tabular-nums text-zinc-900 dark:text-zinc-100">
                           {formatRupiah(po.totalAmount)}
                         </td>
-                        <td className="px-5 py-3.5 text-right">
+                        <td className="px-5 py-3.5 text-right whitespace-nowrap">
                           <div className="inline-flex items-center justify-end gap-1.5">
                             {isUnpaid && canAdjustStock && (
                               <button
                                 type="button"
                                 disabled={payingId === po.id}
                                 onClick={() => handleMarkPaid(po.id)}
-                                className="rounded-lg bg-brand-700 px-2.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-brand-800 disabled:opacity-50"
+                                className="rounded-lg bg-brand-700 px-2.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-brand-800 disabled:opacity-50 cursor-pointer"
                               >
                                 {payingId === po.id ? '...' : 'Lunasi'}
+                              </button>
+                            )}
+                            {canAdjustStock && (
+                              <button
+                                type="button"
+                                onClick={() => startEditPurchase(po)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer"
+                                title="Edit faktur pembelian (ubah barang / qty / harga)"
+                              >
+                                <Edit3 className="h-3.5 w-3.5" />
+                                Edit
                               </button>
                             )}
                             <button
                               type="button"
                               onClick={() => setDetailPurchase(po)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800/50"
+                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer"
                             >
                               <Eye className="h-3.5 w-3.5" />
                               Detail
@@ -939,12 +1300,22 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                                   purchase: po,
                                 })
                               }
-                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-2.5 py-1.5 text-xs font-medium text-brand-700 dark:text-brand-500 hover:bg-brand-50 dark:hover:bg-brand-900/30"
+                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-2.5 py-1.5 text-xs font-medium text-brand-700 dark:text-brand-500 hover:bg-brand-50 dark:hover:bg-brand-900/30 cursor-pointer"
                               title="Cetak Faktur PDF"
                             >
                               <FileText className="h-3.5 w-3.5" />
                               PDF
                             </button>
+                            {canAdjustStock && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeletePurchase(po)}
+                                className="rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] p-1.5 text-zinc-400 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 cursor-pointer"
+                                title="Hapus faktur pembelian & koreksi stok"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -954,6 +1325,14 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
               </tbody>
             </table>
           </div>
+
+          <TablePagination
+            totalItems={filteredHistory.length}
+            currentPage={safeHistoryPage}
+            pageSize={DEFAULT_PAGE_SIZE}
+            itemLabel="faktur pembelian"
+            onPageChange={setHistoryPage}
+          />
         </div>
       )}
 
@@ -1054,13 +1433,23 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
               )}
             </div>
 
-            <div className="flex items-center justify-end gap-2 border-t border-zinc-200/90 dark:border-zinc-800 px-5 py-4">
+            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-zinc-200/90 dark:border-zinc-800 px-5 py-4">
+              {canAdjustStock && (
+                <button
+                  type="button"
+                  onClick={() => startEditPurchase(detailPurchase)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-3.5 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer"
+                >
+                  <Edit3 className="h-3.5 w-3.5" />
+                  Edit Faktur
+                </button>
+              )}
               {detailPurchase.paymentStatus === 'unpaid' && canAdjustStock && (
                 <button
                   type="button"
                   disabled={payingId === detailPurchase.id}
                   onClick={() => handleMarkPaid(detailPurchase.id)}
-                  className="rounded-lg bg-brand-700 px-4 py-2 text-xs font-semibold text-white hover:bg-brand-800 disabled:opacity-50"
+                  className="rounded-lg bg-brand-700 px-4 py-2 text-xs font-semibold text-white hover:bg-brand-800 disabled:opacity-50 cursor-pointer"
                 >
                   Tandai Lunas
                 </button>
@@ -1074,7 +1463,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                     purchase: detailPurchase,
                   })
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-4 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800/50"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-4 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer"
               >
                 <FileText className="h-3.5 w-3.5 text-brand-700 dark:text-brand-500" />
                 Unduh Faktur PDF
@@ -1082,13 +1471,85 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
               <button
                 type="button"
                 onClick={() => setDetailPurchase(null)}
-                className="rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-4 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800/50"
+                className="rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] px-4 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer"
               >
                 Tutup
               </button>
             </div>
           </div>
         </div>
+      )}
+
+      {/* Single Delete Confirmation Modal */}
+      {confirmDeletePurchase && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#121620] p-5 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 p-2 text-rose-600 dark:text-rose-400">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+                  Hapus Faktur Pembelian {confirmDeletePurchase.invoiceNumber}?
+                </h3>
+                <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">
+                  Distributor: <strong>{confirmDeletePurchase.distributorName}</strong> (
+                  {formatRupiah(confirmDeletePurchase.totalAmount)}). Stok barang yang sebelumnya
+                  masuk dari faktur ini akan otomatis dikurangi kembali di cabang{' '}
+                  <strong>{confirmDeletePurchase.branchName || activeBranch.name}</strong> dan
+                  tercatat di Mutasi Stok.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingSingle}
+                onClick={() => setConfirmDeletePurchase(null)}
+                className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-3.5 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={deletingSingle}
+                onClick={handleDeleteSinglePurchase}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {deletingSingle ? 'Menghapus...' : 'Ya, Hapus & Koreksi Stok'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Delete Confirmation Modal */}
+      <BulkDeleteConfirmModal
+        open={bulkConfirmOpen}
+        count={selectedIds.length}
+        itemLabel="faktur pembelian"
+        description="Stok barang yang sebelumnya masuk dari seluruh faktur terpilih akan otomatis dikurangi kembali dan dicatat di Mutasi Stok."
+        deleting={bulkDeleting}
+        onCancel={() => setBulkConfirmOpen(false)}
+        onConfirm={handleBulkDeletePurchases}
+      />
+
+      {/* Excel Import Modal */}
+      {importModalOpen && (
+        <PurchaseExcelImportModal
+          activeBranch={activeBranch}
+          products={products}
+          distributors={distributors}
+          canSeeCost={canSeeCost}
+          onClose={() => setImportModalOpen(false)}
+          onCompleted={async (summaryMsg) => {
+            setImportModalOpen(false);
+            await onRefreshState();
+            setActiveTab('history');
+            setNotice({ type: 'ok', text: summaryMsg });
+          }}
+        />
       )}
     </div>
   );
