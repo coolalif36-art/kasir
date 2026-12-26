@@ -29,6 +29,7 @@ import {
   Store,
   Sun,
   Tag,
+  TrendingUp,
   Truck,
   Users,
   X,
@@ -79,6 +80,7 @@ import { BundlesView } from './components/BundlesView';
 import { SiplahView } from './components/SiplahView';
 import { ConsignmentView } from './components/ConsignmentView';
 import { ConsignmentReportView } from './components/ConsignmentReportView';
+import { ProfitReportView } from './components/ProfitReportView';
 import { PdfPreviewModal } from './components/PdfPreviewModal';
 
 type NavTabId =
@@ -100,6 +102,7 @@ type NavTabId =
   | 'purchases'
   | 'stock_opname'
   | 'labels'
+  | 'profit_reports'
   | 'reports'
   | 'receipt'
   | 'backup'
@@ -364,6 +367,12 @@ export default function App() {
         label: 'Paket Bundling',
         icon: Gift,
         visible: hasPerm('bundles_manage') || hasPerm('inventory_view'),
+      },
+      {
+        id: 'profit_reports',
+        label: 'Laporan Keuntungan',
+        icon: TrendingUp,
+        visible: hasPerm('reports_profit'),
       },
       {
         id: 'reports',
@@ -1213,6 +1222,23 @@ export default function App() {
                   products={workspace.products}
                   canEditTemplates={hasPerm('inventory_manage') || hasPerm('receipt_settings')}
                   onRefreshState={refreshState}
+                />
+              )}
+
+              {activeTab === 'profit_reports' && hasPerm('reports_profit') && (
+                <ProfitReportView
+                  store={workspace.store}
+                  branches={allBranches}
+                  activeBranch={activeBranch}
+                  isBranchLocked={isBranchLocked}
+                  operatorName={workspace.user.displayName}
+                  categories={workspace.categories}
+                  products={workspace.products}
+                  transactions={workspace.transactions}
+                  consignments={workspace.consignments || []}
+                  siplahOrders={workspace.siplahOrders || []}
+                  salesReturns={workspace.salesReturns || []}
+                  cashMovements={workspace.cashMovements || []}
                 />
               )}
 
