@@ -39,8 +39,7 @@ const HEADERS = [
   'Distributor',
   'HPP',
   'Harga Eceran',
-  'Harga Member',
-  'Harga Instansi',
+  'Harga Reseller',
   'Harga Grosir',
   'Min Qty Grosir',
   'Stok',
@@ -63,7 +62,6 @@ const TEMPLATE_DATA: SheetData = [
     { value: 'CV Sumber Kertas & ATK Jaya', type: String },
     { value: 2800, type: Number },
     { value: 4000, type: Number },
-    { value: 3800, type: Number },
     { value: 3500, type: Number },
     { value: 3200, type: Number },
     { value: 10, type: Number },
@@ -84,7 +82,6 @@ const TEMPLATE_DATA: SheetData = [
     { value: 'PT Distribusi Buku Nusantara', type: String },
     { value: 68000, type: Number },
     { value: 99000, type: Number },
-    { value: 92000, type: Number },
     { value: 88000, type: Number },
     { value: 82000, type: Number },
     { value: 5, type: Number },
@@ -110,8 +107,7 @@ export async function downloadExcelTemplate(): Promise<void> {
       { width: 24 },
       { width: 12 },
       { width: 13 },
-      { width: 13 },
-      { width: 13 },
+      { width: 14 },
       { width: 13 },
       { width: 13 },
       { width: 9 },
@@ -151,8 +147,7 @@ export async function exportProductsToExcel(params: {
       'Distributor',
       ...(includeCost ? ['HPP'] : []),
       'Harga Eceran',
-      'Harga Member',
-      'Harga Instansi',
+      'Harga Reseller',
       'Harga Grosir',
       'Min Qty Grosir',
       'Stok',
@@ -173,7 +168,6 @@ export async function exportProductsToExcel(params: {
         { value: p.distributorName || '', type: String },
         ...(includeCost ? [{ value: p.costPrice, type: Number }] : []),
         { value: p.priceRetail, type: Number },
-        { value: p.priceMember, type: Number },
         { value: p.priceGold, type: Number },
         { value: p.priceWholesale, type: Number },
         { value: p.wholesaleMinQty, type: Number },
@@ -200,7 +194,6 @@ export async function exportProductsToExcel(params: {
         { width: 14 },
         { width: 14 },
         { width: 14 },
-        { width: 14 },
         { width: 10 },
         { width: 10 },
         { width: 10 },
@@ -222,8 +215,7 @@ export async function exportProductsToExcel(params: {
       'Distributor',
       ...(includeCost ? ['HPP'] : []),
       'Harga Eceran',
-      'Harga Member',
-      'Harga Instansi',
+      'Harga Reseller',
       'Harga Grosir',
       'Min Qty Grosir',
       'Stok',
@@ -244,7 +236,6 @@ export async function exportProductsToExcel(params: {
         { value: p.distributorName || '', type: String },
         ...(includeCost ? [{ value: p.costPrice, type: Number }] : []),
         { value: p.priceRetail, type: Number },
-        { value: p.priceMember, type: Number },
         { value: p.priceGold, type: Number },
         { value: p.priceWholesale, type: Number },
         { value: p.wholesaleMinQty, type: Number },
@@ -267,7 +258,6 @@ export async function exportProductsToExcel(params: {
         { width: 12 },
         { width: 24 },
         ...(includeCost ? [{ width: 13 }] : []),
-        { width: 14 },
         { width: 14 },
         { width: 14 },
         { width: 14 },
@@ -296,8 +286,7 @@ export async function exportProductsToExcel(params: {
     'Distributor',
     ...(includeCost ? ['HPP'] : []),
     'Harga Eceran',
-    'Harga Member',
-    'Harga Instansi',
+    'Harga Reseller',
     'Harga Grosir',
     'Min Qty Grosir',
     'Stok',
@@ -320,7 +309,6 @@ export async function exportProductsToExcel(params: {
       { value: p.distributorName || '', type: String },
       ...(includeCost ? [{ value: p.costPrice, type: Number }] : []),
       { value: p.priceRetail, type: Number },
-      { value: p.priceMember, type: Number },
       { value: p.priceGold, type: Number },
       { value: p.priceWholesale, type: Number },
       { value: p.wholesaleMinQty, type: Number },
@@ -346,8 +334,7 @@ export async function exportProductsToExcel(params: {
       { width: 24 },
       ...(includeCost ? [{ width: 12 }] : []),
       { width: 13 },
-      { width: 13 },
-      { width: 13 },
+      { width: 14 },
       { width: 13 },
       { width: 13 },
       { width: 9 },
@@ -522,16 +509,13 @@ export async function parseExcelProductsFile(file: File): Promise<ExcelProductRo
       pickField(row, ['harga eceran', 'eceran', 'harga jual', 'harga', 'price', 'retail']),
       0
     );
-    const priceMember = toSafeNum(
-      pickField(row, ['harga member', 'harga pelajar', 'harga silver', 'member', 'silver']),
+    const priceGold = toSafeNum(
+      pickField(row, ['harga reseller', 'reseller', 'harga instansi', 'harga gold', 'gold', 'vip']),
       priceRetail
     );
-    const priceGold = toSafeNum(
-      pickField(row, ['harga instansi', 'harga sekolah', 'harga gold', 'gold', 'vip']),
-      priceMember
-    );
+    const priceMember = priceRetail;
     const priceWholesale = toSafeNum(
-      pickField(row, ['harga grosir', 'harga reseller', 'grosir', 'platinum', 'wholesale']),
+      pickField(row, ['harga grosir', 'grosir', 'platinum', 'wholesale']),
       priceGold
     );
     const wholesaleMinQty = Math.max(

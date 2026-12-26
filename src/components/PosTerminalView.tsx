@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ACTIVE_PRICE_MODES,
   BranchRecord,
   BundlePromoRecord,
   CartItem,
@@ -60,7 +61,7 @@ interface PosTerminalViewProps {
   onSeedDemo: () => Promise<void>;
 }
 
-const PRICE_MODES: PriceMode[] = ['auto', 'retail', 'member', 'gold', 'wholesale'];
+const PRICE_MODES: PriceMode[] = ACTIVE_PRICE_MODES;
 const PAYMENT_METHODS: PaymentMethod[] = ['cash', 'qris', 'transfer', 'card', 'credit'];
 
 function playScanBeep() {
@@ -1245,7 +1246,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                 </span>
               )}
             </div>
-            <div className="grid grid-cols-5 gap-1 p-1 bg-zinc-200/70 dark:bg-zinc-800 rounded-xl">
+            <div className="grid grid-cols-4 gap-1 p-1 bg-zinc-200/70 dark:bg-zinc-800 rounded-xl">
               {PRICE_MODES.map((mode) => (
                 <button
                   key={mode}

@@ -959,8 +959,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       <th className="py-3 px-3 text-right">Stok ({activeBranch.code})</th>
                       {canSeeCost && <th className="py-3 px-3 text-right">HPP</th>}
                       <th className="py-3 px-3 text-right">Eceran</th>
-                      <th className="py-3 px-3 text-right">Member</th>
-                      <th className="py-3 px-3 text-right">Instansi</th>
+                      <th className="py-3 px-3 text-right">Reseller</th>
                       <th className="py-3 px-3 text-right">Grosir</th>
                       <th className="py-3 px-4 text-right">Aksi</th>
                     </tr>
@@ -1083,9 +1082,6 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         )}
                         <td className="py-3 px-3 text-right font-mono font-medium tabular-nums text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
                           {formatRupiah(p.priceRetail)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
-                          {formatRupiah(p.priceMember)}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
                           {formatRupiah(p.priceGold)}
@@ -1352,6 +1348,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           <th className="py-2 px-3">Nama Produk</th>
                           <th className="py-2 px-3">Distributor</th>
                           <th className="py-2 px-3 text-right">Eceran</th>
+                          <th className="py-2 px-3 text-right">Reseller</th>
                           <th className="py-2 px-3 text-right">Grosir</th>
                           <th className="py-2 px-3 text-right">Stok</th>
                           <th className="py-2 px-3">Status</th>
@@ -1365,6 +1362,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                             <td className="py-2 px-3 text-zinc-600 dark:text-zinc-400">{row.distributorName || '-'}</td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums">
                               {formatRupiah(row.priceRetail)}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">
+                              {formatRupiah(row.priceGold)}
                             </td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums">
                               {formatRupiah(row.priceWholesale)}
@@ -1857,17 +1857,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">Harga Member Pelajar</label>
-                    <input
-                      type="number"
-                      min={0}
-                      value={form.priceMember}
-                      onChange={(e) => setForm({ ...form, priceMember: Number(e.target.value) })}
-                      className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-zinc-200/90 dark:border-zinc-800 rounded-lg"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">Harga Instansi / Sekolah</label>
+                    <label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">Harga Reseller</label>
                     <input
                       type="number"
                       min={0}
@@ -1877,7 +1867,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">Harga Grosir / Reseller</label>
+                    <label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">Harga Grosir</label>
                     <input
                       type="number"
                       min={0}

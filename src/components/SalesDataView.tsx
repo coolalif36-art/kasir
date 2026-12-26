@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ACTIVE_PRICE_MODES,
   AuthUser,
   BranchRecord,
   MEMBER_TIER_LABELS,
@@ -1242,7 +1243,7 @@ export const SalesDataView: React.FC<SalesDataViewProps> = ({
                     }}
                     className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-900 focus:border-brand-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
                   >
-                    {(Object.keys(PRICE_MODE_LABELS) as PriceMode[]).map((mode) => (
+                    {ACTIVE_PRICE_MODES.map((mode) => (
                       <option key={mode} value={mode}>
                         {PRICE_MODE_LABELS[mode]}
                       </option>

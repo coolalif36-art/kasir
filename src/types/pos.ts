@@ -856,18 +856,20 @@ export const MEMBER_TIER_LABELS: Record<TransactionMemberTier, string> = {
 
 export const APPLIED_TIER_LABELS: Record<AppliedPriceTier, string> = {
   retail: 'Eceran',
-  member: 'Pelajar / Member',
-  gold: 'Instansi / Sekolah',
-  wholesale: 'Grosir / Reseller',
+  member: 'Member',
+  gold: 'Reseller',
+  wholesale: 'Grosir',
 };
 
 export const PRICE_MODE_LABELS: Record<PriceMode, string> = {
   auto: 'Otomatis',
   retail: 'Eceran',
   member: 'Member',
-  gold: 'Instansi',
+  gold: 'Reseller',
   wholesale: 'Grosir',
 };
+
+export const ACTIVE_PRICE_MODES: PriceMode[] = ['auto', 'retail', 'gold', 'wholesale'];
 
 export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   cash: 'Tunai',

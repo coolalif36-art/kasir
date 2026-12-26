@@ -665,23 +665,29 @@ function resolveItemPrice(
   priceMode: PriceMode
 ): { unitPrice: number; appliedTier: AppliedPriceTier; retailPrice: number } {
   const retail = Math.max(0, product.priceRetail);
-  const member = Math.max(0, product.priceMember || retail);
-  const gold = Math.max(0, product.priceGold || member);
-  const wholesale = Math.max(0, product.priceWholesale || gold);
+  const reseller = Math.max(0, product.priceGold || retail);
+  const wholesale = Math.max(0, product.priceWholesale || reseller);
   const minQty = Math.max(1, product.wholesaleMinQty || 5);
 
   if (priceMode !== 'auto') {
-    const map: Record<AppliedPriceTier, number> = { retail, member, gold, wholesale };
-    return { unitPrice: map[priceMode], appliedTier: priceMode, retailPrice: retail };
+    if (priceMode === 'gold') {
+      return { unitPrice: reseller, appliedTier: 'gold', retailPrice: retail };
+    }
+    if (priceMode === 'wholesale') {
+      return { unitPrice: wholesale, appliedTier: 'wholesale', retailPrice: retail };
+    }
+    return { unitPrice: retail, appliedTier: 'retail', retailPrice: retail };
   }
 
   const candidates: Array<{ tier: AppliedPriceTier; price: number }> = [
     { tier: 'retail', price: retail },
   ];
-  if (memberTier === 'silver') candidates.push({ tier: 'member', price: member });
-  if (memberTier === 'gold') candidates.push({ tier: 'gold', price: gold });
-  if (memberTier === 'platinum') candidates.push({ tier: 'wholesale', price: wholesale });
-  if (qty >= minQty) candidates.push({ tier: 'wholesale', price: wholesale });
+  if (memberTier === 'gold' || memberTier === 'platinum') {
+    candidates.push({ tier: 'gold', price: reseller });
+  }
+  if (qty >= minQty) {
+    candidates.push({ tier: 'wholesale', price: wholesale });
+  }
 
   candidates.sort((a, b) => a.price - b.price);
   return { unitPrice: candidates[0].price, appliedTier: candidates[0].tier, retailPrice: retail };
@@ -1844,8 +1850,8 @@ export async function saveProductApi(
     existing.distributorName = dist?.name || cleanStr(payload.distributorName, 100);
     if (canCost) existing.costPrice = cleanNum(payload.costPrice);
     existing.priceRetail = cleanNum(payload.priceRetail);
-    existing.priceMember = cleanNum(payload.priceMember || payload.priceRetail);
-    existing.priceGold = cleanNum(payload.priceGold || payload.priceMember || payload.priceRetail);
+    existing.priceMember = cleanNum(payload.priceRetail);
+    existing.priceGold = cleanNum(payload.priceGold || payload.priceRetail);
     existing.priceWholesale = cleanNum(
       payload.priceWholesale || payload.priceGold || payload.priceRetail
     );
@@ -1901,8 +1907,8 @@ export async function saveProductApi(
     distributorName: dist?.name || cleanStr(payload.distributorName, 100),
     costPrice: canCost ? cleanNum(payload.costPrice) : 0,
     priceRetail: cleanNum(payload.priceRetail),
-    priceMember: cleanNum(payload.priceMember || payload.priceRetail),
-    priceGold: cleanNum(payload.priceGold || payload.priceMember || payload.priceRetail),
+    priceMember: cleanNum(payload.priceRetail),
+    priceGold: cleanNum(payload.priceGold || payload.priceRetail),
     priceWholesale: cleanNum(payload.priceWholesale || payload.priceGold || payload.priceRetail),
     wholesaleMinQty: Math.max(1, Math.round(cleanNum(payload.wholesaleMinQty, 1, 100000))),
     stock: initStock,
@@ -2070,8 +2076,8 @@ export async function importExcelProductsApi(
         distributorName: dist?.name || cleanStr(row.distributorName, 100),
         costPrice: canCost ? cleanNum(row.costPrice) : 0,
         priceRetail: cleanNum(row.priceRetail),
-        priceMember: cleanNum(row.priceMember || row.priceRetail),
-        priceGold: cleanNum(row.priceGold || row.priceMember || row.priceRetail),
+        priceMember: cleanNum(row.priceRetail),
+        priceGold: cleanNum(row.priceGold || row.priceRetail),
         priceWholesale: cleanNum(row.priceWholesale || row.priceGold || row.priceRetail),
         wholesaleMinQty: Math.max(1, Math.round(cleanNum(row.wholesaleMinQty, 1, 100000))),
         stock: stockVal,

@@ -22,9 +22,8 @@ export function resolveItemPrice(
   priceMode: PriceMode
 ): ResolvedPrice {
   const retail = Math.max(0, Number(product.priceRetail) || 0);
-  const member = Math.max(0, Number(product.priceMember) || retail);
-  const gold = Math.max(0, Number(product.priceGold) || member);
-  const wholesale = Math.max(0, Number(product.priceWholesale) || gold);
+  const reseller = Math.max(0, Number(product.priceGold) || retail);
+  const wholesale = Math.max(0, Number(product.priceWholesale) || reseller);
   const minQty = Math.max(1, Number(product.wholesaleMinQty) || 5);
 
   let appliedTier: AppliedPriceTier = 'retail';
@@ -32,23 +31,27 @@ export function resolveItemPrice(
   let reasonLabel = 'Harga Eceran';
 
   if (priceMode !== 'auto') {
-    appliedTier = priceMode;
     switch (priceMode) {
       case 'retail':
+        appliedTier = 'retail';
         unitPrice = retail;
         reasonLabel = 'Manual: Eceran';
         break;
-      case 'member':
-        unitPrice = member;
-        reasonLabel = 'Manual: Member Pelajar';
-        break;
       case 'gold':
-        unitPrice = gold;
-        reasonLabel = 'Manual: Instansi / Sekolah';
+        appliedTier = 'gold';
+        unitPrice = reseller;
+        reasonLabel = 'Manual: Reseller';
         break;
       case 'wholesale':
+        appliedTier = 'wholesale';
         unitPrice = wholesale;
-        reasonLabel = 'Manual: Grosir / Reseller';
+        reasonLabel = 'Manual: Grosir';
+        break;
+      case 'member':
+      default:
+        appliedTier = 'retail';
+        unitPrice = retail;
+        reasonLabel = 'Manual: Eceran';
         break;
     }
   } else {
@@ -56,12 +59,8 @@ export function resolveItemPrice(
       { tier: 'retail', price: retail, label: 'Harga Eceran' },
     ];
 
-    if (memberTier === 'silver') {
-      candidates.push({ tier: 'member', price: member, label: 'Member Pelajar' });
-    } else if (memberTier === 'gold') {
-      candidates.push({ tier: 'gold', price: gold, label: 'Instansi / Sekolah' });
-    } else if (memberTier === 'platinum') {
-      candidates.push({ tier: 'wholesale', price: wholesale, label: 'Reseller / Grosir' });
+    if (memberTier === 'gold' || memberTier === 'platinum') {
+      candidates.push({ tier: 'gold', price: reseller, label: 'Harga Reseller' });
     }
 
     if (qty >= minQty) {

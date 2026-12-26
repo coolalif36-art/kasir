@@ -306,7 +306,7 @@ export const ReceiptSettingsView: React.FC<ReceiptSettingsViewProps> = ({
                     ['showCashier', 'Tampilkan Nama Kasir'],
                     ['showMember', 'Tampilkan Nama & Level Member'],
                     ['showSku', 'Tampilkan Kode SKU Barang'],
-                    ['showPriceTier', 'Tampilkan Label Multi-Harga (Member/Instansi/Grosir)'],
+                    ['showPriceTier', 'Tampilkan Label Multi-Harga (Eceran/Reseller/Grosir)'],
                     ['showSavings', 'Tampilkan Total Hemat / Diskon'],
                     ['showTax', 'Tampilkan Rincian PPN'],
                     ['autoCut', 'Perintah Potong Kertas Otomatis (Auto-Cut)'],
@@ -420,7 +420,7 @@ export const ReceiptSettingsView: React.FC<ReceiptSettingsViewProps> = ({
               {form.showMember && (
                 <div className="flex justify-between">
                   <span className="text-slate-500">Pelanggan</span>
-                  <span className="font-sans">SDN 01 (Instansi)</span>
+                  <span className="font-sans">Toko Mitra (Reseller)</span>
                 </div>
               )}
             </div>
@@ -434,7 +434,7 @@ export const ReceiptSettingsView: React.FC<ReceiptSettingsViewProps> = ({
                 {form.showSku && <p className="text-[10px] text-slate-400">SKU: KRT-HVS-A4</p>}
                 <div className="flex justify-between text-[11px] text-slate-500">
                   <span>2 rim x Rp 49.000</span>
-                  {form.showPriceTier && <span className="font-sans">Instansi / Sekolah</span>}
+                  {form.showPriceTier && <span className="font-sans">Reseller</span>}
                 </div>
               </div>
             </div>
@@ -446,7 +446,7 @@ export const ReceiptSettingsView: React.FC<ReceiptSettingsViewProps> = ({
               </div>
               {form.showSavings && (
                 <div className="flex justify-between text-emerald-700">
-                  <span>Hemat Instansi</span>
+                  <span>Hemat Reseller</span>
                   <span>-{formatRupiah(12000)}</span>
                 </div>
               )}
