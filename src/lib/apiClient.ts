@@ -682,8 +682,10 @@ function resolveItemPrice(
   const candidates: Array<{ tier: AppliedPriceTier; price: number }> = [
     { tier: 'retail', price: retail },
   ];
-  if (memberTier === 'gold' || memberTier === 'platinum') {
+  if (memberTier === 'gold') {
     candidates.push({ tier: 'gold', price: reseller });
+  } else if (memberTier === 'platinum') {
+    candidates.push({ tier: 'wholesale', price: wholesale });
   }
   if (qty >= minQty) {
     candidates.push({ tier: 'wholesale', price: wholesale });
@@ -696,7 +698,6 @@ function resolveItemPrice(
 function computeTier(totalSpent: number, store: StoreConfig): MemberTier {
   if (totalSpent >= store.platinumThreshold) return 'platinum';
   if (totalSpent >= store.goldThreshold) return 'gold';
-  if (totalSpent >= store.silverThreshold) return 'silver';
   return 'regular';
 }
 

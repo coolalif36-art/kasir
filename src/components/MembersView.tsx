@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Edit3, FileText, Plus, Search, Trash2, X } from 'lucide-react';
 import {
+  ACTIVE_MEMBER_TIERS,
   Member,
   MEMBER_TIER_LABELS,
   MemberTier,
@@ -29,7 +30,7 @@ interface MembersViewProps {
   onRefreshState: () => Promise<void>;
 }
 
-const TIERS: MemberTier[] = ['regular', 'silver', 'gold', 'platinum'];
+const TIERS: MemberTier[] = ACTIVE_MEMBER_TIERS;
 
 export const MembersView: React.FC<MembersViewProps> = ({
   store,
@@ -64,8 +65,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
 
   const tierCounts = useMemo(
     () => ({
-      regular: members.filter((m) => m.tier === 'regular').length,
-      silver: members.filter((m) => m.tier === 'silver').length,
+      regular: members.filter((m) => m.tier === 'regular' || m.tier === 'silver').length,
       gold: members.filter((m) => m.tier === 'gold').length,
       platinum: members.filter((m) => m.tier === 'platinum').length,
     }),
@@ -75,7 +75,10 @@ export const MembersView: React.FC<MembersViewProps> = ({
   const filteredMembers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return members.filter((m) => {
-      if (tierFilter !== 'all' && m.tier !== tierFilter) return false;
+      if (tierFilter !== 'all') {
+        const normalizedTier: MemberTier = m.tier === 'silver' ? 'regular' : m.tier;
+        if (normalizedTier !== tierFilter) return false;
+      }
       if (!q) return true;
       return (
         m.name.toLowerCase().includes(q) ||
@@ -171,7 +174,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
     setForm({
       memberCode: member.memberCode,
       name: member.name,
-      tier: member.tier,
+      tier: member.tier === 'silver' ? 'regular' : member.tier,
       points: member.points,
       phone: member.phone || '',
       email: member.email || '',
@@ -197,56 +200,43 @@ export const MembersView: React.FC<MembersViewProps> = ({
   };
 
   const getNextTierInfo = (member: Member) => {
-    if (member.tier === 'regular') {
-      const rem = Math.max(0, store.silverThreshold - member.totalSpent);
-      return rem === 0 ? 'Siap naik Pelajar & Guru' : `Kurang ${formatRupiah(rem)} ke Pelajar`;
-    }
-    if (member.tier === 'silver') {
+    if (member.tier === 'regular' || member.tier === 'silver') {
       const rem = Math.max(0, store.goldThreshold - member.totalSpent);
-      return rem === 0 ? 'Siap naik Instansi' : `Kurang ${formatRupiah(rem)} ke Instansi`;
+      return rem === 0 ? 'Siap naik Reseller' : `Kurang ${formatRupiah(rem)} ke Reseller`;
     }
     if (member.tier === 'gold') {
       const rem = Math.max(0, store.platinumThreshold - member.totalSpent);
-      return rem === 0 ? 'Siap naik Reseller' : `Kurang ${formatRupiah(rem)} ke Reseller`;
+      return rem === 0 ? 'Siap naik Grosir' : `Kurang ${formatRupiah(rem)} ke Grosir`;
     }
     return 'Level Tertinggi (Harga Grosir)';
   };
 
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-4">
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">Reguler / Pelajar</p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">Reguler (Eceran)</p>
           <p className="text-2xl font-bold font-mono tabular-nums text-zinc-900 dark:text-zinc-100 mt-1">
             {formatNumber(tierCounts.regular)}
           </p>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">Harga Eceran · Kumpul Poin</p>
         </div>
         <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-4">
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">Member Pelajar &amp; Guru</p>
-          <p className="text-2xl font-bold font-mono tabular-nums text-zinc-900 dark:text-zinc-100 mt-1">
-            {formatNumber(tierCounts.silver)}
-          </p>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 font-mono tabular-nums">
-            Belanja &ge; {formatRupiah(store.silverThreshold)}
-          </p>
-        </div>
-        <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-4">
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">Instansi / Sekolah</p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">Reseller</p>
           <p className="text-2xl font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400 mt-1">
             {formatNumber(tierCounts.gold)}
           </p>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 font-mono tabular-nums">
-            Belanja &ge; {formatRupiah(store.goldThreshold)}
+            Harga Reseller · Belanja &ge; {formatRupiah(store.goldThreshold)}
           </p>
         </div>
         <div className="bg-white dark:bg-[#121620] border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-4">
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">Reseller / Grosir ATK</p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">Grosir</p>
           <p className="text-2xl font-bold font-mono tabular-nums text-brand-700 dark:text-brand-500 mt-1">
             {formatNumber(tierCounts.platinum)}
           </p>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 font-mono tabular-nums">
-            Belanja &ge; {formatRupiah(store.platinumThreshold)}
+            Harga Grosir · Belanja &ge; {formatRupiah(store.platinumThreshold)}
           </p>
         </div>
       </div>

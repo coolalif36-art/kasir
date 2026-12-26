@@ -1077,29 +1077,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Total belanja akumulatif member menentukan kenaikan level otomatis saat checkout.
               </p>
 
-              <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <div>
                   <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    Ambang Member Pelajar &amp; Guru (Rp)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    step={50000}
-                    value={storeForm.silverThreshold}
-                    onChange={(e) =>
-                      setStoreForm({ ...storeForm, silverThreshold: Number(e.target.value) })
-                    }
-                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-2 font-mono text-sm tabular-nums text-zinc-900 dark:text-zinc-100 focus:border-brand-600 focus:outline-none"
-                  />
-                  <p className="mt-1 font-mono text-xs text-zinc-500 dark:text-zinc-400">
-                    {formatRupiah(storeForm.silverThreshold)}
-                  </p>
-                </div>
-
-                <div>
-                  <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    Ambang Instansi / Sekolah (Rp)
+                    Ambang Level Reseller (Rp)
                   </label>
                   <input
                     type="number"
@@ -1118,7 +1099,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 <div>
                   <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    Ambang Reseller / Grosir ATK (Rp)
+                    Ambang Level Grosir (Rp)
                   </label>
                   <input
                     type="number"

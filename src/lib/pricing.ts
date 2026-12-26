@@ -59,8 +59,10 @@ export function resolveItemPrice(
       { tier: 'retail', price: retail, label: 'Harga Eceran' },
     ];
 
-    if (memberTier === 'gold' || memberTier === 'platinum') {
+    if (memberTier === 'gold') {
       candidates.push({ tier: 'gold', price: reseller, label: 'Harga Reseller' });
+    } else if (memberTier === 'platinum') {
+      candidates.push({ tier: 'wholesale', price: wholesale, label: 'Harga Grosir' });
     }
 
     if (qty >= minQty) {
@@ -90,7 +92,6 @@ export function resolveItemPrice(
 export function computeMemberTier(totalSpent: number, store: StoreConfig): MemberTier {
   if (totalSpent >= store.platinumThreshold) return 'platinum';
   if (totalSpent >= store.goldThreshold) return 'gold';
-  if (totalSpent >= store.silverThreshold) return 'silver';
   return 'regular';
 }
 

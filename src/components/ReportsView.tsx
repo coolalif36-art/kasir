@@ -424,9 +424,13 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   }, [completedEntries]);
 
   const tierBreakdown = useMemo(() => {
-    const tiers: TransactionMemberTier[] = ['walkin', 'regular', 'silver', 'gold', 'platinum'];
+    const tiers: TransactionMemberTier[] = ['walkin', 'regular', 'gold', 'platinum'];
     return tiers.map((tier) => {
-      const rows = completedEntries.filter((e) => e.tx.memberTier === tier);
+      const rows = completedEntries.filter((e) => {
+        const normalized: TransactionMemberTier =
+          e.tx.memberTier === 'silver' ? 'regular' : e.tx.memberTier;
+        return normalized === tier;
+      });
       return {
         tier,
         count: rows.length,

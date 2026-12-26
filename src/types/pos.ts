@@ -848,11 +848,13 @@ export interface BootstrapPayload {
 
 export const MEMBER_TIER_LABELS: Record<TransactionMemberTier, string> = {
   walkin: 'Pembeli Umum',
-  regular: 'Reguler / Pelajar',
-  silver: 'Member Pelajar & Guru',
-  gold: 'Instansi / Sekolah',
-  platinum: 'Reseller / Grosir ATK',
+  regular: 'Reguler (Eceran)',
+  silver: 'Reguler (Eceran)',
+  gold: 'Reseller',
+  platinum: 'Grosir',
 };
+
+export const ACTIVE_MEMBER_TIERS: MemberTier[] = ['regular', 'gold', 'platinum'];
 
 export const APPLIED_TIER_LABELS: Record<AppliedPriceTier, string> = {
   retail: 'Eceran',
