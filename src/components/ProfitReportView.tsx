@@ -11,8 +11,13 @@ import {
 } from 'recharts';
 import {
   AlertTriangle,
+  ArrowRight,
   BookOpen,
   Building2,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   FileSpreadsheet,
   FileText,
   GraduationCap,
@@ -54,7 +59,12 @@ import {
   ProfitChannelFilter,
   ProfitPeriodKey,
 } from '../lib/profitReport';
-import { exportProfitReportExcel, exportProfitReportPdf } from '../lib/profitPdf';
+import {
+  exportProfitByProductPdf,
+  exportProfitByTransactionPdf,
+  exportProfitReportExcel,
+  exportProfitReportPdf,
+} from '../lib/profitPdf';
 import { DEFAULT_PAGE_SIZE, TablePagination } from './TablePagination';
 
 interface ProfitReportViewProps {
@@ -72,7 +82,7 @@ interface ProfitReportViewProps {
   cashMovements: CashMovementRecord[];
 }
 
-type ProfitTabKey = 'summary' | 'products' | 'categories' | 'details';
+type ProfitTabKey = 'summary' | 'transactions' | 'products' | 'categories' | 'expenses';
 type ProductSortKey =
   | 'profit_desc'
   | 'profit_asc'
@@ -80,6 +90,12 @@ type ProductSortKey =
   | 'margin_asc'
   | 'revenue_desc'
   | 'qty_desc';
+type InvoiceSortKey =
+  | 'date_desc'
+  | 'profit_desc'
+  | 'profit_asc'
+  | 'revenue_desc'
+  | 'margin_desc';
 
 const CHANNEL_LABELS: Record<ProfitChannelFilter, string> = {
   all: 'Semua Saluran',
@@ -90,6 +106,22 @@ const CHANNEL_LABELS: Record<ProfitChannelFilter, string> = {
 
 function fmtPct(n: number): string {
   return `${(n || 0).toFixed(1)}%`;
+}
+
+function getChannelBadgeClass(channel: 'pos' | 'consignment' | 'siplah'): string {
+  if (channel === 'pos') {
+    return 'bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300';
+  }
+  if (channel === 'consignment') {
+    return 'bg-purple-100 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300';
+  }
+  return 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300';
+}
+
+function getMarginBadgeClass(margin: number): string {
+  if (margin < 0) return 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300';
+  if (margin >= 25) return 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300';
+  return 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300';
 }
 
 export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
@@ -121,14 +153,20 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
   const [siplahPaidOnly, setSiplahPaidOnly] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ProfitTabKey>('summary');
+
+  // Product detail tab state
   const [productSearch, setProductSearch] = useState('');
   const [productSort, setProductSort] = useState<ProductSortKey>('profit_desc');
   const [productAlertFilter, setProductAlertFilter] = useState<'all' | 'missing_cost' | 'loss'>('all');
   const [productPage, setProductPage] = useState(1);
+  const [expandedProductKeys, setExpandedProductKeys] = useState<Set<string>>(() => new Set());
 
-  const [detailSubTab, setDetailSubTab] = useState<'invoices' | 'expenses'>('invoices');
+  // Transaction detail tab state
   const [invoiceSearch, setInvoiceSearch] = useState('');
+  const [invoiceSort, setInvoiceSort] = useState<InvoiceSortKey>('date_desc');
+  const [invoiceAlertFilter, setInvoiceAlertFilter] = useState<'all' | 'loss' | 'missing_cost'>('all');
   const [invoicePage, setInvoicePage] = useState(1);
+  const [expandedInvoiceIds, setExpandedInvoiceIds] = useState<Set<string>>(() => new Set());
 
   const [exportingExcel, setExportingExcel] = useState(false);
 
@@ -204,6 +242,7 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
     ]
   );
 
+  // Filtered & sorted Products
   const filteredProducts = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
     const list = report.productRows.filter((row) => {
@@ -228,6 +267,29 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
     return list;
   }, [report.productRows, productSearch, productSort, productAlertFilter]);
 
+  const productTotals = useMemo(() => {
+    let qty = 0;
+    let discount = 0;
+    let revenue = 0;
+    let cogs = 0;
+    let profit = 0;
+    for (const r of filteredProducts) {
+      qty += r.qtySold;
+      discount += r.discountOrCommission;
+      revenue += r.netRevenue;
+      cogs += r.cogs;
+      profit += r.grossProfit;
+    }
+    return {
+      qty,
+      discount,
+      revenue,
+      cogs,
+      profit,
+      margin: revenue > 0 ? (profit / revenue) * 100 : 0,
+    };
+  }, [filteredProducts]);
+
   useEffect(() => {
     setProductPage(1);
   }, [productSearch, productSort, productAlertFilter, period, branchFilter, channelFilter, categoryFilter]);
@@ -237,26 +299,137 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
     return filteredProducts.slice(start, start + DEFAULT_PAGE_SIZE);
   }, [filteredProducts, productPage]);
 
+  // Filtered & sorted Transactions
+  const invoiceAlertCounts = useMemo(() => {
+    let loss = 0;
+    let missingCost = 0;
+    for (const inv of report.invoiceRows) {
+      if (inv.grossProfit < 0) loss += 1;
+      if (inv.hasMissingCost) missingCost += 1;
+    }
+    return { loss, missingCost };
+  }, [report.invoiceRows]);
+
   const filteredInvoices = useMemo(() => {
     const q = invoiceSearch.trim().toLowerCase();
-    if (!q) return report.invoiceRows;
-    return report.invoiceRows.filter(
-      (r) =>
-        r.reference.toLowerCase().includes(q) ||
-        r.customerName.toLowerCase().includes(q) ||
-        r.channelLabel.toLowerCase().includes(q)
-    );
-  }, [report.invoiceRows, invoiceSearch]);
+    const list = report.invoiceRows.filter((inv) => {
+      if (invoiceAlertFilter === 'loss' && inv.grossProfit >= 0) return false;
+      if (invoiceAlertFilter === 'missing_cost' && !inv.hasMissingCost) return false;
+      if (!q) return true;
+      return (
+        inv.reference.toLowerCase().includes(q) ||
+        inv.customerName.toLowerCase().includes(q) ||
+        inv.actorName.toLowerCase().includes(q) ||
+        inv.channelLabel.toLowerCase().includes(q) ||
+        inv.paymentInfo.toLowerCase().includes(q) ||
+        inv.items.some(
+          (item) =>
+            item.name.toLowerCase().includes(q) || item.sku.toLowerCase().includes(q)
+        )
+      );
+    });
+
+    list.sort((a, b) => {
+      if (invoiceSort === 'date_desc') return b.date.localeCompare(a.date);
+      if (invoiceSort === 'profit_desc') return b.grossProfit - a.grossProfit;
+      if (invoiceSort === 'profit_asc') return a.grossProfit - b.grossProfit;
+      if (invoiceSort === 'revenue_desc') return b.netRevenue - a.netRevenue;
+      return b.marginPercent - a.marginPercent;
+    });
+    return list;
+  }, [report.invoiceRows, invoiceSearch, invoiceSort, invoiceAlertFilter]);
+
+  const invoiceTotals = useMemo(() => {
+    let qty = 0;
+    let discount = 0;
+    let revenue = 0;
+    let cogs = 0;
+    let profit = 0;
+    for (const inv of filteredInvoices) {
+      qty += inv.totalQty;
+      discount += inv.discountOrCommission;
+      revenue += inv.netRevenue;
+      cogs += inv.cogs;
+      profit += inv.grossProfit;
+    }
+    return {
+      qty,
+      discount,
+      revenue,
+      cogs,
+      profit,
+      margin: revenue > 0 ? (profit / revenue) * 100 : 0,
+    };
+  }, [filteredInvoices]);
 
   useEffect(() => {
     setInvoicePage(1);
-  }, [invoiceSearch, period, branchFilter, channelFilter, categoryFilter]);
+  }, [invoiceSearch, invoiceSort, invoiceAlertFilter, period, branchFilter, channelFilter, categoryFilter]);
 
   const pagedInvoices = useMemo(() => {
     const start = (invoicePage - 1) * DEFAULT_PAGE_SIZE;
     return filteredInvoices.slice(start, start + DEFAULT_PAGE_SIZE);
   }, [filteredInvoices, invoicePage]);
 
+  // Expand / collapse helpers
+  const toggleInvoiceExpand = (rowKey: string) => {
+    setExpandedInvoiceIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowKey)) next.delete(rowKey);
+      else next.add(rowKey);
+      return next;
+    });
+  };
+
+  const allPagedInvoicesExpanded =
+    pagedInvoices.length > 0 &&
+    pagedInvoices.every((inv) => expandedInvoiceIds.has(`${inv.channel}-${inv.id}`));
+
+  const toggleAllPagedInvoices = () => {
+    setExpandedInvoiceIds((prev) => {
+      const next = new Set(prev);
+      if (allPagedInvoicesExpanded) {
+        for (const inv of pagedInvoices) next.delete(`${inv.channel}-${inv.id}`);
+      } else {
+        for (const inv of pagedInvoices) next.add(`${inv.channel}-${inv.id}`);
+      }
+      return next;
+    });
+  };
+
+  const toggleProductExpand = (productKey: string) => {
+    setExpandedProductKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(productKey)) next.delete(productKey);
+      else next.add(productKey);
+      return next;
+    });
+  };
+
+  const allPagedProductsExpanded =
+    pagedProducts.length > 0 &&
+    pagedProducts.every((row) => expandedProductKeys.has(row.key));
+
+  const toggleAllPagedProducts = () => {
+    setExpandedProductKeys((prev) => {
+      const next = new Set(prev);
+      if (allPagedProductsExpanded) {
+        for (const row of pagedProducts) next.delete(row.key);
+      } else {
+        for (const row of pagedProducts) next.add(row.key);
+      }
+      return next;
+    });
+  };
+
+  const jumpToInvoiceDetail = (reference: string, channel: 'pos' | 'consignment' | 'siplah', invoiceId: string) => {
+    setInvoiceAlertFilter('all');
+    setInvoiceSearch(reference);
+    setExpandedInvoiceIds(new Set([`${channel}-${invoiceId}`]));
+    setActiveTab('transactions');
+  };
+
+  // Export handlers
   const handleExportPdf = () => {
     exportProfitReportPdf({
       store,
@@ -265,6 +438,28 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
       categoryLabel,
       operatorName,
       report,
+    });
+  };
+
+  const handleExportTransactionsPdf = () => {
+    exportProfitByTransactionPdf({
+      store,
+      branchLabel: activeBranchLabel,
+      channelLabel: CHANNEL_LABELS[channelFilter],
+      periodLabel: report.periodLabel,
+      operatorName,
+      invoices: filteredInvoices,
+    });
+  };
+
+  const handleExportProductsPdf = () => {
+    exportProfitByProductPdf({
+      store,
+      branchLabel: activeBranchLabel,
+      channelLabel: CHANNEL_LABELS[channelFilter],
+      periodLabel: report.periodLabel,
+      operatorName,
+      products: filteredProducts,
     });
   };
 
@@ -294,7 +489,7 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
             Laporan Keuntungan (Laba Rugi)
           </h1>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-            Analisa laba kotor, HPP, beban operasional, dan laba bersih dari POS, Konsinyasi, serta SIPLah.
+            Analisa laba kotor, HPP, beban operasional, dan rincian untung per transaksi maupun per barang.
           </p>
         </div>
 
@@ -306,7 +501,7 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-zinc-800 dark:text-zinc-200 bg-white dark:bg-[#121620] border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/60 rounded-lg whitespace-nowrap cursor-pointer disabled:opacity-50"
           >
             <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-            {exportingExcel ? 'Menyiapkan Excel...' : 'Export Excel (.xlsx)'}
+            {exportingExcel ? 'Menyiapkan Excel...' : 'Export Excel Detail (6 Sheet)'}
           </button>
           <button
             type="button"
@@ -314,7 +509,7 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-brand-700 hover:bg-brand-800 rounded-lg whitespace-nowrap cursor-pointer"
           >
             <FileText className="w-3.5 h-3.5" />
-            Preview / Cetak PDF
+            PDF Laba Rugi
           </button>
         </div>
       </div>
@@ -487,7 +682,10 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
             {formatRupiah(report.totalGrossProfit)}
           </p>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-            Margin Kotor: <span className="font-semibold text-zinc-800 dark:text-zinc-200">{fmtPct(report.grossMarginPercent)}</span>
+            Margin Kotor:{' '}
+            <span className="font-semibold text-zinc-800 dark:text-zinc-200">
+              {fmtPct(report.grossMarginPercent)}
+            </span>
           </p>
         </div>
 
@@ -525,7 +723,7 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
         </div>
       </div>
 
-      {/* Data Quality Alerts (Missing HPP / Negative Margin) */}
+      {/* Data Quality Alerts */}
       {(report.missingCostProductCount > 0 || report.negativeMarginProductCount > 0) && (
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 text-xs text-amber-900 dark:text-amber-200">
           <div className="flex items-start gap-2.5">
@@ -551,7 +749,7 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
             }}
             className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-600 hover:bg-amber-700 text-white cursor-pointer shrink-0"
           >
-            Cek Daftar Produk
+            Cek Daftar Barang
           </button>
         </div>
       )}
@@ -563,9 +761,10 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
             {(
               [
                 ['summary', 'Ringkasan & Laba Rugi'],
-                ['products', `Laba per Produk (${report.productRows.length})`],
-                ['categories', `Laba per Kategori (${report.categoryRows.length})`],
-                ['details', `Rincian Nota & Beban (${report.invoiceRows.length})`],
+                ['transactions', `Per Transaksi (${report.invoiceRows.length})`],
+                ['products', `Per Barang (${report.productRows.length})`],
+                ['categories', `Per Kategori (${report.categoryRows.length})`],
+                ['expenses', `Beban Operasional (${report.expenseCount})`],
               ] as Array<[ProfitTabKey, string]>
             ).map(([key, label]) => (
               <button
@@ -591,6 +790,41 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
         {/* TAB 1: SUMMARY & INCOME STATEMENT */}
         {activeTab === 'summary' && (
           <div className="p-4 lg:p-5 space-y-6">
+            {/* Quick drill-down shortcuts */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setActiveTab('transactions')}
+                className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-zinc-50/90 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800 hover:border-brand-500/60 transition text-left cursor-pointer group"
+              >
+                <div>
+                  <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                    Bedah Keuntungan per Transaksi ({formatNumber(report.invoiceRows.length)} nota)
+                  </p>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    Klik setiap nota untuk melihat rincian harga jual, diskon, HPP, dan laba per item barang.
+                  </p>
+                </div>
+                <ArrowRight className="w-4 h-4 text-zinc-400 group-hover:text-brand-600 dark:group-hover:text-brand-400 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('products')}
+                className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-zinc-50/90 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800 hover:border-brand-500/60 transition text-left cursor-pointer group"
+              >
+                <div>
+                  <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                    Bedah Keuntungan per Barang ({formatNumber(report.productRows.length)} produk)
+                  </p>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    Lihat rata-rata harga jual, HPP/unit, untung/unit, komposisi saluran, &amp; riwayat nota per barang.
+                  </p>
+                </div>
+                <ArrowRight className="w-4 h-4 text-zinc-400 group-hover:text-brand-600 dark:group-hover:text-brand-400 shrink-0" />
+              </button>
+            </div>
+
             {/* Trend Chart */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
@@ -655,7 +889,6 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
                   </h3>
                 </div>
                 <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-xs">
-                  {/* Pendapatan */}
                   <div className="px-4 py-2.5 bg-zinc-50/40 dark:bg-zinc-900/30 font-semibold text-zinc-700 dark:text-zinc-300 uppercase tracking-wider text-[11px]">
                     A. Pendapatan Penjualan (Ex-PPN)
                   </div>
@@ -710,7 +943,6 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
                     <span className="font-mono text-sm">{formatRupiah(report.totalNetRevenue)}</span>
                   </div>
 
-                  {/* HPP */}
                   <div className="px-4 py-2.5 bg-zinc-50/40 dark:bg-zinc-900/30 font-semibold text-zinc-700 dark:text-zinc-300 uppercase tracking-wider text-[11px]">
                     B. Harga Pokok Penjualan (HPP / Modal)
                   </div>
@@ -737,13 +969,11 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
                     <span className="font-mono text-sm">-{formatRupiah(report.totalCogs)}</span>
                   </div>
 
-                  {/* Laba Kotor */}
                   <div className="px-4 py-3 flex items-center justify-between bg-brand-700/8 dark:bg-brand-500/10 font-bold text-brand-800 dark:text-brand-300">
                     <span>LABA KOTOR (Margin {fmtPct(report.grossMarginPercent)})</span>
                     <span className="font-mono text-sm">{formatRupiah(report.totalGrossProfit)}</span>
                   </div>
 
-                  {/* Operating Expenses */}
                   {!report.isCategoryScoped && (
                     <>
                       <div className="px-4 py-2.5 bg-zinc-50/40 dark:bg-zinc-900/30 font-semibold text-zinc-700 dark:text-zinc-300 uppercase tracking-wider text-[11px]">
@@ -775,7 +1005,6 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
                         </span>
                       </div>
 
-                      {/* Net Profit */}
                       <div
                         className={`px-4 py-3.5 flex items-center justify-between font-bold text-sm ${
                           report.netProfit >= 0
@@ -896,9 +1125,507 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
           </div>
         )}
 
-        {/* TAB 2: PROFIT PER PRODUCT */}
+        {/* TAB 2: DETAILED PROFIT PER TRANSACTION (EXPANDABLE LINE ITEMS) */}
+        {activeTab === 'transactions' && (
+          <div className="p-4 space-y-4">
+            {/* Filtered Mini Summary */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+              <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800">
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Jumlah Nota</p>
+                <p className="text-sm font-bold font-mono text-zinc-900 dark:text-zinc-100 mt-0.5">
+                  {formatNumber(filteredInvoices.length)}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800">
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Total Qty</p>
+                <p className="text-sm font-bold font-mono text-zinc-900 dark:text-zinc-100 mt-0.5">
+                  {formatNumber(invoiceTotals.qty)} unit
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800">
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Diskon / Komisi</p>
+                <p className="text-sm font-bold font-mono text-zinc-800 dark:text-zinc-200 mt-0.5">
+                  {formatRupiah(invoiceTotals.discount)}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800">
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Omzet Bersih</p>
+                <p className="text-sm font-bold font-mono text-zinc-900 dark:text-zinc-100 mt-0.5">
+                  {formatRupiah(invoiceTotals.revenue)}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800">
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Total HPP</p>
+                <p className="text-sm font-bold font-mono text-amber-700 dark:text-amber-400 mt-0.5">
+                  {formatRupiah(invoiceTotals.cogs)}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-900/60">
+                <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                  Laba Kotor ({fmtPct(invoiceTotals.margin)})
+                </p>
+                <p
+                  className={`text-sm font-bold font-mono mt-0.5 ${
+                    invoiceTotals.profit >= 0
+                      ? 'text-emerald-700 dark:text-emerald-300'
+                      : 'text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  {formatRupiah(invoiceTotals.profit)}
+                </p>
+              </div>
+            </div>
+
+            {/* Toolbar */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="relative flex-1 min-w-[230px] max-w-md">
+                <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={invoiceSearch}
+                  onChange={(e) => setInvoiceSearch(e.target.value)}
+                  placeholder="Cari no. nota, pelanggan, sekolah, mitra, kasir, atau nama/SKU barang..."
+                  className="w-full pl-9 pr-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg text-zinc-900 dark:text-zinc-100"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={invoiceAlertFilter}
+                  onChange={(e) =>
+                    setInvoiceAlertFilter(e.target.value as 'all' | 'loss' | 'missing_cost')
+                  }
+                  className="px-3 py-2 text-xs bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg text-zinc-900 dark:text-zinc-100"
+                >
+                  <option value="all">Semua Nota</option>
+                  <option value="loss">Hanya Nota Rugi ({invoiceAlertCounts.loss})</option>
+                  <option value="missing_cost">Ada Barang HPP Rp 0 ({invoiceAlertCounts.missingCost})</option>
+                </select>
+
+                <select
+                  value={invoiceSort}
+                  onChange={(e) => setInvoiceSort(e.target.value as InvoiceSortKey)}
+                  className="px-3 py-2 text-xs bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg text-zinc-900 dark:text-zinc-100"
+                >
+                  <option value="date_desc">Urutkan: Terbaru</option>
+                  <option value="profit_desc">Urutkan: Laba Tertinggi</option>
+                  <option value="profit_asc">Urutkan: Laba Terendah / Rugi</option>
+                  <option value="revenue_desc">Urutkan: Omzet Tertinggi</option>
+                  <option value="margin_desc">Urutkan: Margin (%) Tertinggi</option>
+                </select>
+
+                <button
+                  type="button"
+                  onClick={toggleAllPagedInvoices}
+                  disabled={pagedInvoices.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 bg-zinc-100 dark:bg-zinc-800/80 hover:bg-zinc-200/80 dark:hover:bg-zinc-800 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {allPagedInvoicesExpanded ? (
+                    <>
+                      <ChevronsDownUp className="w-3.5 h-3.5" />
+                      Tutup Semua
+                    </>
+                  ) : (
+                    <>
+                      <ChevronsUpDown className="w-3.5 h-3.5" />
+                      Buka Semua
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleExportTransactionsPdf}
+                  disabled={filteredInvoices.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-brand-700 hover:bg-brand-800 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  PDF Per Transaksi
+                </button>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              Klik baris transaksi untuk membuka rincian tiap barang, harga jual, potongan diskon/komisi, HPP, dan laba per item.
+            </p>
+
+            {/* Expandable Transactions Table */}
+            <div className="overflow-x-auto border border-zinc-200/90 dark:border-zinc-800 rounded-xl">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-zinc-50 dark:bg-zinc-900/70 text-zinc-600 dark:text-zinc-400 border-b border-zinc-200/90 dark:border-zinc-800">
+                  <tr>
+                    <th className="w-9 px-2.5 py-2.5" aria-label="Expand" />
+                    <th className="px-3 py-2.5 font-semibold">Tanggal</th>
+                    <th className="px-3 py-2.5 font-semibold">No. Nota &amp; Saluran</th>
+                    <th className="px-3 py-2.5 font-semibold">Pelanggan / Mitra / Sekolah</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Item / Qty</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Disc / Komisi</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Omzet Bersih</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Total HPP</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Laba Kotor</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Margin</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                  {pagedInvoices.length === 0 ? (
+                    <tr>
+                      <td colSpan={10} className="px-4 py-8 text-center text-zinc-500 dark:text-zinc-400">
+                        Tidak ada transaksi yang cocok dengan filter atau pencarian.
+                      </td>
+                    </tr>
+                  ) : (
+                    pagedInvoices.map((inv) => {
+                      const rowKey = `${inv.channel}-${inv.id}`;
+                      const isExpanded = expandedInvoiceIds.has(rowKey);
+                      return (
+                        <React.Fragment key={rowKey}>
+                          <tr
+                            onClick={() => toggleInvoiceExpand(rowKey)}
+                            className={`cursor-pointer transition ${
+                              isExpanded
+                                ? 'bg-brand-50/40 dark:bg-brand-950/20'
+                                : 'hover:bg-zinc-50/80 dark:hover:bg-zinc-900/40'
+                            }`}
+                          >
+                            <td className="px-2.5 py-2.5 text-zinc-500 dark:text-zinc-400">
+                              <button
+                                type="button"
+                                aria-label={isExpanded ? 'Tutup detail transaksi' : 'Buka detail transaksi'}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleInvoiceExpand(rowKey);
+                                }}
+                                className="p-1 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
+                              >
+                                {isExpanded ? (
+                                  <ChevronDown className="w-4 h-4 text-brand-700 dark:text-brand-400" />
+                                ) : (
+                                  <ChevronRight className="w-4 h-4" />
+                                )}
+                              </button>
+                            </td>
+                            <td className="px-3 py-2.5 whitespace-nowrap text-zinc-600 dark:text-zinc-400">
+                              {formatDateTime(inv.date)}
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+                                  {inv.reference}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${getChannelBadgeClass(
+                                    inv.channel
+                                  )}`}
+                                >
+                                  {inv.channelLabel}
+                                </span>
+                                {inv.hasMissingCost && (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                                    HPP Rp 0
+                                  </span>
+                                )}
+                                {inv.grossProfit < 0 && (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300">
+                                    Rugi
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                                Petugas: {inv.actorName} · {inv.branchName}
+                              </p>
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <p className="font-medium text-zinc-800 dark:text-zinc-200">
+                                {inv.customerName}
+                              </p>
+                              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                                {inv.paymentInfo}
+                              </p>
+                            </td>
+                            <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                              <p className="font-mono font-medium text-zinc-800 dark:text-zinc-200">
+                                {formatNumber(inv.totalQty)} unit
+                              </p>
+                              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                {inv.itemCount} item
+                              </p>
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                              {inv.discountOrCommission > 0
+                                ? `-${formatRupiah(inv.discountOrCommission)}`
+                                : '-'}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono font-medium text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
+                              {formatRupiah(inv.netRevenue)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                              {formatRupiah(inv.cogs)}
+                            </td>
+                            <td
+                              className={`px-3 py-2.5 text-right font-mono font-semibold whitespace-nowrap ${
+                                inv.grossProfit >= 0
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }`}
+                            >
+                              {formatRupiah(inv.grossProfit)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                              <span
+                                className={`px-2 py-0.5 rounded font-semibold ${getMarginBadgeClass(
+                                  inv.marginPercent
+                                )}`}
+                              >
+                                {fmtPct(inv.marginPercent)}
+                              </span>
+                            </td>
+                          </tr>
+
+                          {/* Expanded Line-Item Breakdown */}
+                          {isExpanded && (
+                            <tr className="bg-zinc-50/90 dark:bg-zinc-950/60">
+                              <td colSpan={10} className="px-4 py-3.5">
+                                <div className="space-y-3">
+                                  {/* Invoice formula recap */}
+                                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white dark:bg-[#121620] border border-zinc-200/80 dark:border-zinc-800 text-[11px]">
+                                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-zinc-600 dark:text-zinc-400">
+                                      <span>
+                                        Subtotal Kotor:{' '}
+                                        <strong className="font-mono text-zinc-900 dark:text-zinc-100">
+                                          {formatRupiah(inv.grossRevenue)}
+                                        </strong>
+                                      </span>
+                                      <span>
+                                        Diskon/Komisi:{' '}
+                                        <strong className="font-mono text-amber-700 dark:text-amber-400">
+                                          -{formatRupiah(inv.discountOrCommission)}
+                                        </strong>
+                                      </span>
+                                      <span>
+                                        Omzet Bersih:{' '}
+                                        <strong className="font-mono text-zinc-900 dark:text-zinc-100">
+                                          {formatRupiah(inv.netRevenue)}
+                                        </strong>
+                                      </span>
+                                      <span>
+                                        HPP:{' '}
+                                        <strong className="font-mono text-zinc-800 dark:text-zinc-200">
+                                          -{formatRupiah(inv.cogs)}
+                                        </strong>
+                                      </span>
+                                      <span>
+                                        Laba Kotor:{' '}
+                                        <strong
+                                          className={`font-mono ${
+                                            inv.grossProfit >= 0
+                                              ? 'text-emerald-700 dark:text-emerald-400'
+                                              : 'text-red-600 dark:text-red-400'
+                                          }`}
+                                        >
+                                          {formatRupiah(inv.grossProfit)} ({fmtPct(inv.marginPercent)})
+                                        </strong>
+                                      </span>
+                                    </div>
+                                    {inv.taxAmount > 0 && (
+                                      <span className="text-zinc-500 dark:text-zinc-400 font-mono">
+                                        PPN (di luar laba): {formatRupiah(inv.taxAmount)}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {/* Nested Line Items Table */}
+                                  <div className="overflow-x-auto rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#121620]">
+                                    <table className="w-full text-[11px] text-left">
+                                      <thead className="bg-zinc-100/80 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 border-b border-zinc-200/80 dark:border-zinc-800">
+                                        <tr>
+                                          <th className="px-3 py-2 font-semibold">SKU</th>
+                                          <th className="px-3 py-2 font-semibold">Nama Barang</th>
+                                          <th className="px-3 py-2 font-semibold">Skema / Tier</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Qty</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Harga Jual</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Disc/Komisi</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Omzet Bersih</th>
+                                          <th className="px-3 py-2 font-semibold text-right">HPP/Unit</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Total HPP</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Laba Item</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Margin</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
+                                        {inv.items.map((item, idx) => (
+                                          <tr
+                                            key={`${rowKey}-item-${idx}`}
+                                            className="hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40"
+                                          >
+                                            <td className="px-3 py-2 font-mono text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                                              {item.sku}
+                                            </td>
+                                            <td className="px-3 py-2">
+                                              <p className="font-medium text-zinc-900 dark:text-zinc-100">
+                                                {item.name}
+                                              </p>
+                                              <div className="flex items-center gap-1.5 text-[10px] text-zinc-500 dark:text-zinc-400">
+                                                <span>{item.category}</span>
+                                                {item.missingCost && (
+                                                  <span className="px-1 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 font-medium">
+                                                    HPP Rp 0
+                                                  </span>
+                                                )}
+                                              </div>
+                                            </td>
+                                            <td className="px-3 py-2 text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                                              {item.tierLabel}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
+                                              {formatNumber(item.qty)} {item.unit}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
+                                              {formatRupiah(item.unitPrice)}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
+                                              {item.discountShare > 0
+                                                ? `-${formatRupiah(item.discountShare)}`
+                                                : '-'}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono font-medium text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
+                                              {formatRupiah(item.netRevenue)}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                                              {formatRupiah(item.unitCost)}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                                              {formatRupiah(item.cogs)}
+                                            </td>
+                                            <td
+                                              className={`px-3 py-2 text-right font-mono font-semibold whitespace-nowrap ${
+                                                item.grossProfit >= 0
+                                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                                  : 'text-red-600 dark:text-red-400'
+                                              }`}
+                                            >
+                                              {formatRupiah(item.grossProfit)}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono whitespace-nowrap">
+                                              <span
+                                                className={`px-1.5 py-0.5 rounded font-semibold ${getMarginBadgeClass(
+                                                  item.marginPercent
+                                                )}`}
+                                              >
+                                                {fmtPct(item.marginPercent)}
+                                              </span>
+                                            </td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })
+                  )}
+                </tbody>
+                {filteredInvoices.length > 0 && (
+                  <tfoot className="bg-zinc-50 dark:bg-zinc-900/80 border-t border-zinc-200 dark:border-zinc-800 font-semibold text-zinc-900 dark:text-zinc-100">
+                    <tr>
+                      <td colSpan={4} className="px-3 py-2.5">
+                        Total {formatNumber(filteredInvoices.length)} Transaksi Terfilter
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                        {formatNumber(invoiceTotals.qty)} unit
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                        {invoiceTotals.discount > 0 ? `-${formatRupiah(invoiceTotals.discount)}` : '-'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                        {formatRupiah(invoiceTotals.revenue)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                        {formatRupiah(invoiceTotals.cogs)}
+                      </td>
+                      <td
+                        className={`px-3 py-2.5 text-right font-mono whitespace-nowrap ${
+                          invoiceTotals.profit >= 0
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {formatRupiah(invoiceTotals.profit)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                        {fmtPct(invoiceTotals.margin)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
+              </table>
+            </div>
+
+            <TablePagination
+              totalItems={filteredInvoices.length}
+              currentPage={invoicePage}
+              pageSize={DEFAULT_PAGE_SIZE}
+              onPageChange={setInvoicePage}
+              itemLabel="transaksi"
+            />
+          </div>
+        )}
+
+        {/* TAB 3: DETAILED PROFIT PER PRODUCT (UNIT ECONOMICS + TX HISTORY) */}
         {activeTab === 'products' && (
           <div className="p-4 space-y-4">
+            {/* Filtered Mini Summary */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+              <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800">
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Produk Terjual</p>
+                <p className="text-sm font-bold font-mono text-zinc-900 dark:text-zinc-100 mt-0.5">
+                  {formatNumber(filteredProducts.length)} SKU
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800">
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Total Qty Terjual</p>
+                <p className="text-sm font-bold font-mono text-zinc-900 dark:text-zinc-100 mt-0.5">
+                  {formatNumber(productTotals.qty)} unit
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800">
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Diskon / Komisi</p>
+                <p className="text-sm font-bold font-mono text-zinc-800 dark:text-zinc-200 mt-0.5">
+                  {formatRupiah(productTotals.discount)}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800">
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Omzet Bersih</p>
+                <p className="text-sm font-bold font-mono text-zinc-900 dark:text-zinc-100 mt-0.5">
+                  {formatRupiah(productTotals.revenue)}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800">
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Total HPP</p>
+                <p className="text-sm font-bold font-mono text-amber-700 dark:text-amber-400 mt-0.5">
+                  {formatRupiah(productTotals.cogs)}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-900/60">
+                <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                  Laba Kotor ({fmtPct(productTotals.margin)})
+                </p>
+                <p
+                  className={`text-sm font-bold font-mono mt-0.5 ${
+                    productTotals.profit >= 0
+                      ? 'text-emerald-700 dark:text-emerald-300'
+                      : 'text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  {formatRupiah(productTotals.profit)}
+                </p>
+              </div>
+            </div>
+
+            {/* Toolbar */}
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="relative flex-1 min-w-[220px] max-w-md">
                 <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -919,7 +1646,7 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
                   }
                   className="px-3 py-2 text-xs bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg text-zinc-900 dark:text-zinc-100"
                 >
-                  <option value="all">Semua Produk</option>
+                  <option value="all">Semua Barang</option>
                   <option value="loss">Hanya Margin Negatif / Rugi ({report.negativeMarginProductCount})</option>
                   <option value="missing_cost">Hanya HPP Rp 0 ({report.missingCostProductCount})</option>
                 </select>
@@ -936,89 +1663,383 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
                   <option value="revenue_desc">Urutkan: Omzet Tertinggi</option>
                   <option value="qty_desc">Urutkan: Qty Terlaris</option>
                 </select>
+
+                <button
+                  type="button"
+                  onClick={toggleAllPagedProducts}
+                  disabled={pagedProducts.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 bg-zinc-100 dark:bg-zinc-800/80 hover:bg-zinc-200/80 dark:hover:bg-zinc-800 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {allPagedProductsExpanded ? (
+                    <>
+                      <ChevronsDownUp className="w-3.5 h-3.5" />
+                      Tutup Semua
+                    </>
+                  ) : (
+                    <>
+                      <ChevronsUpDown className="w-3.5 h-3.5" />
+                      Buka Semua
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleExportProductsPdf}
+                  disabled={filteredProducts.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-brand-700 hover:bg-brand-800 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  PDF Per Barang
+                </button>
               </div>
             </div>
 
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              Klik baris barang untuk melihat pembagian laba per saluran (POS / Konsinyasi / SIPLah) serta riwayat seluruh nota penjualan barang tersebut.
+            </p>
+
+            {/* Expandable Products Table */}
             <div className="overflow-x-auto border border-zinc-200/90 dark:border-zinc-800 rounded-xl">
               <table className="w-full text-xs text-left">
                 <thead className="bg-zinc-50 dark:bg-zinc-900/70 text-zinc-600 dark:text-zinc-400 border-b border-zinc-200/90 dark:border-zinc-800">
                   <tr>
-                    <th className="px-3.5 py-2.5 font-semibold">SKU &amp; Nama Produk</th>
-                    <th className="px-3.5 py-2.5 font-semibold">Kategori</th>
-                    <th className="px-3.5 py-2.5 font-semibold text-right">Terjual</th>
-                    <th className="px-3.5 py-2.5 font-semibold text-right">Omzet Bersih</th>
-                    <th className="px-3.5 py-2.5 font-semibold text-right">Total HPP</th>
-                    <th className="px-3.5 py-2.5 font-semibold text-right">Laba Kotor</th>
-                    <th className="px-3.5 py-2.5 font-semibold text-right">Margin</th>
+                    <th className="w-9 px-2.5 py-2.5" aria-label="Expand" />
+                    <th className="px-3 py-2.5 font-semibold">SKU &amp; Nama Barang</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Qty / Nota</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Rata² Jual</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Rata² HPP</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Untung/Unit</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Omzet Bersih</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Total HPP</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Total Laba</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Margin</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
                   {pagedProducts.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="px-4 py-8 text-center text-zinc-500 dark:text-zinc-400">
+                      <td colSpan={10} className="px-4 py-8 text-center text-zinc-500 dark:text-zinc-400">
                         Tidak ada produk terjual yang cocok dengan filter.
                       </td>
                     </tr>
                   ) : (
-                    pagedProducts.map((row) => (
-                      <tr
-                        key={row.key}
-                        className="hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40"
-                      >
-                        <td className="px-3.5 py-2.5">
-                          <p className="font-medium text-zinc-900 dark:text-zinc-100">{row.name}</p>
-                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-                            <span className="font-mono">{row.sku}</span>
-                            {row.missingCost && (
-                              <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-medium">
-                                HPP Rp 0
-                              </span>
-                            )}
-                            {row.grossProfit < 0 && (
-                              <span className="px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 font-medium">
-                                Rugi
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-3.5 py-2.5 text-zinc-600 dark:text-zinc-400">
-                          {row.category}
-                        </td>
-                        <td className="px-3.5 py-2.5 text-right font-mono text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
-                          {formatNumber(row.qtySold)} {row.unit}
-                        </td>
-                        <td className="px-3.5 py-2.5 text-right font-mono text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
-                          {formatRupiah(row.netRevenue)}
-                        </td>
-                        <td className="px-3.5 py-2.5 text-right font-mono text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
-                          {formatRupiah(row.cogs)}
-                        </td>
-                        <td
-                          className={`px-3.5 py-2.5 text-right font-mono font-semibold whitespace-nowrap ${
-                            row.grossProfit >= 0
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-red-600 dark:text-red-400'
-                          }`}
-                        >
-                          {formatRupiah(row.grossProfit)}
-                        </td>
-                        <td className="px-3.5 py-2.5 text-right font-mono whitespace-nowrap">
-                          <span
-                            className={`px-2 py-0.5 rounded font-semibold ${
-                              row.marginPercent < 0
-                                ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
-                                : row.marginPercent >= 25
-                                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                  : 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300'
+                    pagedProducts.map((row) => {
+                      const isExpanded = expandedProductKeys.has(row.key);
+                      return (
+                        <React.Fragment key={row.key}>
+                          <tr
+                            onClick={() => toggleProductExpand(row.key)}
+                            className={`cursor-pointer transition ${
+                              isExpanded
+                                ? 'bg-brand-50/40 dark:bg-brand-950/20'
+                                : 'hover:bg-zinc-50/80 dark:hover:bg-zinc-900/40'
                             }`}
                           >
-                            {fmtPct(row.marginPercent)}
-                          </span>
-                        </td>
-                      </tr>
-                    ))
+                            <td className="px-2.5 py-2.5 text-zinc-500 dark:text-zinc-400">
+                              <button
+                                type="button"
+                                aria-label={isExpanded ? 'Tutup detail barang' : 'Buka detail barang'}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleProductExpand(row.key);
+                                }}
+                                className="p-1 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
+                              >
+                                {isExpanded ? (
+                                  <ChevronDown className="w-4 h-4 text-brand-700 dark:text-brand-400" />
+                                ) : (
+                                  <ChevronRight className="w-4 h-4" />
+                                )}
+                              </button>
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <p className="font-medium text-zinc-900 dark:text-zinc-100">{row.name}</p>
+                              <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                                <span className="font-mono">{row.sku}</span>
+                                <span>· {row.category}</span>
+                                {row.missingCost && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-medium text-[10px]">
+                                    HPP Rp 0
+                                  </span>
+                                )}
+                                {row.grossProfit < 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 font-medium text-[10px]">
+                                    Rugi
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                              <p className="font-mono font-medium text-zinc-800 dark:text-zinc-200">
+                                {formatNumber(row.qtySold)} {row.unit}
+                              </p>
+                              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                {formatNumber(row.txCount)} nota
+                              </p>
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
+                              {formatRupiah(row.avgSellingPrice)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                              {formatRupiah(row.avgCostPrice)}
+                            </td>
+                            <td
+                              className={`px-3 py-2.5 text-right font-mono font-medium whitespace-nowrap ${
+                                row.profitPerUnit >= 0
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }`}
+                            >
+                              {formatRupiah(row.profitPerUnit)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
+                              {formatRupiah(row.netRevenue)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                              {formatRupiah(row.cogs)}
+                            </td>
+                            <td
+                              className={`px-3 py-2.5 text-right font-mono font-semibold whitespace-nowrap ${
+                                row.grossProfit >= 0
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }`}
+                            >
+                              {formatRupiah(row.grossProfit)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                              <span
+                                className={`px-2 py-0.5 rounded font-semibold ${getMarginBadgeClass(
+                                  row.marginPercent
+                                )}`}
+                              >
+                                {fmtPct(row.marginPercent)}
+                              </span>
+                            </td>
+                          </tr>
+
+                          {/* Expanded Per-Channel Breakdown + Full Transaction History */}
+                          {isExpanded && (
+                            <tr className="bg-zinc-50/90 dark:bg-zinc-950/60">
+                              <td colSpan={10} className="px-4 py-3.5">
+                                <div className="space-y-3">
+                                  {/* Channel Breakdown Cards */}
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                                    {(
+                                      [
+                                        {
+                                          label: 'Kasir POS',
+                                          stats: row.channelStats.pos,
+                                          badge: 'text-blue-700 dark:text-blue-400',
+                                        },
+                                        {
+                                          label: 'Konsinyasi',
+                                          stats: row.channelStats.consignment,
+                                          badge: 'text-purple-700 dark:text-purple-400',
+                                        },
+                                        {
+                                          label: 'SIPLah Sekolah',
+                                          stats: row.channelStats.siplah,
+                                          badge: 'text-amber-700 dark:text-amber-400',
+                                        },
+                                      ] as const
+                                    ).map((ch) => (
+                                      <div
+                                        key={ch.label}
+                                        className="p-2.5 rounded-lg bg-white dark:bg-[#121620] border border-zinc-200/80 dark:border-zinc-800 text-[11px]"
+                                      >
+                                        <div className="flex items-center justify-between">
+                                          <span className={`font-semibold ${ch.badge}`}>{ch.label}</span>
+                                          <span className="font-mono text-zinc-600 dark:text-zinc-400">
+                                            {formatNumber(ch.stats.qty)} {row.unit}
+                                          </span>
+                                        </div>
+                                        <div className="mt-1.5 flex items-center justify-between text-zinc-500 dark:text-zinc-400">
+                                          <span>Omzet: {formatRupiah(ch.stats.revenue)}</span>
+                                          <span
+                                            className={`font-mono font-semibold ${
+                                              ch.stats.profit >= 0
+                                                ? 'text-emerald-700 dark:text-emerald-400'
+                                                : 'text-red-600 dark:text-red-400'
+                                            }`}
+                                          >
+                                            {formatRupiah(ch.stats.profit)}
+                                          </span>
+                                        </div>
+                                      </div>
+                                    ))}
+
+                                    <div className="p-2.5 rounded-lg bg-white dark:bg-[#121620] border border-zinc-200/80 dark:border-zinc-800 text-[11px]">
+                                      <div className="flex items-center justify-between">
+                                        <span className="font-semibold text-zinc-700 dark:text-zinc-300">
+                                          Potongan &amp; Kotor
+                                        </span>
+                                        <span className="font-mono text-zinc-500 dark:text-zinc-400">
+                                          {formatNumber(row.entries.length)} baris
+                                        </span>
+                                      </div>
+                                      <div className="mt-1.5 flex items-center justify-between text-zinc-500 dark:text-zinc-400">
+                                        <span>Kotor: {formatRupiah(row.grossRevenue)}</span>
+                                        <span className="font-mono text-amber-700 dark:text-amber-400">
+                                          Disc: -{formatRupiah(row.discountOrCommission)}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  {/* Riwayat Transaksi Barang Ini */}
+                                  <div className="overflow-x-auto rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#121620]">
+                                    <div className="px-3 py-2 border-b border-zinc-200/80 dark:border-zinc-800 flex items-center justify-between bg-zinc-50/70 dark:bg-zinc-900/50">
+                                      <span className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-300">
+                                        Riwayat Transaksi Barang Ini ({row.entries.length} kali terjual)
+                                      </span>
+                                      <span className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                                        Klik No. Nota untuk membuka detail transaksi lengkap
+                                      </span>
+                                    </div>
+                                    <table className="w-full text-[11px] text-left">
+                                      <thead className="bg-zinc-100/70 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 border-b border-zinc-200/80 dark:border-zinc-800">
+                                        <tr>
+                                          <th className="px-3 py-2 font-semibold">Tanggal</th>
+                                          <th className="px-3 py-2 font-semibold">No. Nota</th>
+                                          <th className="px-3 py-2 font-semibold">Saluran</th>
+                                          <th className="px-3 py-2 font-semibold">Pelanggan / Mitra / Sekolah</th>
+                                          <th className="px-3 py-2 font-semibold">Skema</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Qty</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Harga Jual</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Disc/Komisi</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Omzet Bersih</th>
+                                          <th className="px-3 py-2 font-semibold text-right">HPP/Unit</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Total HPP</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Laba</th>
+                                          <th className="px-3 py-2 font-semibold text-right">Margin</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
+                                        {row.entries.map((entry, idx) => (
+                                          <tr
+                                            key={`${row.key}-entry-${idx}`}
+                                            className="hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40"
+                                          >
+                                            <td className="px-3 py-2 whitespace-nowrap text-zinc-600 dark:text-zinc-400">
+                                              {formatDateTime(entry.date)}
+                                            </td>
+                                            <td className="px-3 py-2 whitespace-nowrap">
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  jumpToInvoiceDetail(
+                                                    entry.reference,
+                                                    entry.channel,
+                                                    entry.invoiceId
+                                                  )
+                                                }
+                                                className="font-mono font-semibold text-brand-700 dark:text-brand-400 hover:underline cursor-pointer"
+                                              >
+                                                {entry.reference}
+                                              </button>
+                                            </td>
+                                            <td className="px-3 py-2 whitespace-nowrap">
+                                              <span
+                                                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${getChannelBadgeClass(
+                                                  entry.channel
+                                                )}`}
+                                              >
+                                                {entry.channelLabel}
+                                              </span>
+                                            </td>
+                                            <td className="px-3 py-2 text-zinc-700 dark:text-zinc-300">
+                                              {entry.customerName}
+                                            </td>
+                                            <td className="px-3 py-2 text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                                              {entry.tierLabel}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
+                                              {formatNumber(entry.qty)} {entry.unit}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
+                                              {formatRupiah(entry.unitPrice)}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
+                                              {entry.discountShare > 0
+                                                ? `-${formatRupiah(entry.discountShare)}`
+                                                : '-'}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono font-medium text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
+                                              {formatRupiah(entry.netRevenue)}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                                              {formatRupiah(entry.unitCost)}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                                              {formatRupiah(entry.cogs)}
+                                            </td>
+                                            <td
+                                              className={`px-3 py-2 text-right font-mono font-semibold whitespace-nowrap ${
+                                                entry.grossProfit >= 0
+                                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                                  : 'text-red-600 dark:text-red-400'
+                                              }`}
+                                            >
+                                              {formatRupiah(entry.grossProfit)}
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono whitespace-nowrap">
+                                              <span
+                                                className={`px-1.5 py-0.5 rounded font-semibold ${getMarginBadgeClass(
+                                                  entry.marginPercent
+                                                )}`}
+                                              >
+                                                {fmtPct(entry.marginPercent)}
+                                              </span>
+                                            </td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })
                   )}
                 </tbody>
+                {filteredProducts.length > 0 && (
+                  <tfoot className="bg-zinc-50 dark:bg-zinc-900/80 border-t border-zinc-200 dark:border-zinc-800 font-semibold text-zinc-900 dark:text-zinc-100">
+                    <tr>
+                      <td colSpan={2} className="px-3 py-2.5">
+                        Total {formatNumber(filteredProducts.length)} Barang Terfilter
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                        {formatNumber(productTotals.qty)} unit
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono text-zinc-400">-</td>
+                      <td className="px-3 py-2.5 text-right font-mono text-zinc-400">-</td>
+                      <td className="px-3 py-2.5 text-right font-mono text-zinc-400">-</td>
+                      <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                        {formatRupiah(productTotals.revenue)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                        {formatRupiah(productTotals.cogs)}
+                      </td>
+                      <td
+                        className={`px-3 py-2.5 text-right font-mono whitespace-nowrap ${
+                          productTotals.profit >= 0
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {formatRupiah(productTotals.profit)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                        {fmtPct(productTotals.margin)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             </div>
 
@@ -1027,12 +2048,12 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
               currentPage={productPage}
               pageSize={DEFAULT_PAGE_SIZE}
               onPageChange={setProductPage}
-              itemLabel="produk"
+              itemLabel="barang"
             />
           </div>
         )}
 
-        {/* TAB 3: PROFIT PER CATEGORY */}
+        {/* TAB 4: PROFIT PER CATEGORY */}
         {activeTab === 'categories' && (
           <div className="p-4">
             <div className="overflow-x-auto border border-zinc-200/90 dark:border-zinc-800 rounded-xl">
@@ -1095,7 +2116,9 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
                             <div className="flex-1 h-2 bg-zinc-100 dark:bg-zinc-800 rounded-full overflow-hidden">
                               <div
                                 className="h-full bg-emerald-500 rounded-full"
-                                style={{ width: `${Math.min(100, Math.max(0, cat.profitSharePercent))}%` }}
+                                style={{
+                                  width: `${Math.min(100, Math.max(0, cat.profitSharePercent))}%`,
+                                }}
                               />
                             </div>
                             <span className="font-mono text-[11px] text-zinc-600 dark:text-zinc-400 w-10 text-right">
@@ -1112,181 +2135,70 @@ export const ProfitReportView: React.FC<ProfitReportViewProps> = ({
           </div>
         )}
 
-        {/* TAB 4: INVOICES & OPERATING EXPENSES */}
-        {activeTab === 'details' && (
-          <div className="p-4 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="inline-flex items-center gap-1 p-1 bg-zinc-100 dark:bg-zinc-800/80 rounded-lg">
-                <button
-                  type="button"
-                  onClick={() => setDetailSubTab('invoices')}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-                    detailSubTab === 'invoices'
-                      ? 'bg-white dark:bg-[#121620] text-zinc-900 dark:text-zinc-100 shadow-xs'
-                      : 'text-zinc-600 dark:text-zinc-400'
-                  }`}
-                >
-                  Keuntungan per Nota ({report.invoiceRows.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDetailSubTab('expenses')}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-                    detailSubTab === 'expenses'
-                      ? 'bg-white dark:bg-[#121620] text-zinc-900 dark:text-zinc-100 shadow-xs'
-                      : 'text-zinc-600 dark:text-zinc-400'
-                  }`}
-                >
-                  Beban Operasional Kas ({report.expenseCount})
-                </button>
-              </div>
-
-              {detailSubTab === 'invoices' && (
-                <div className="relative flex-1 min-w-[200px] max-w-sm">
-                  <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={invoiceSearch}
-                    onChange={(e) => setInvoiceSearch(e.target.value)}
-                    placeholder="Cari nomor nota, sekolah, mitra, pelanggan..."
-                    className="w-full pl-9 pr-3 py-2 text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 rounded-lg text-zinc-900 dark:text-zinc-100"
-                  />
-                </div>
-              )}
-            </div>
-
-            {detailSubTab === 'invoices' ? (
-              <>
-                <div className="overflow-x-auto border border-zinc-200/90 dark:border-zinc-800 rounded-xl">
-                  <table className="w-full text-xs text-left">
-                    <thead className="bg-zinc-50 dark:bg-zinc-900/70 text-zinc-600 dark:text-zinc-400 border-b border-zinc-200/90 dark:border-zinc-800">
-                      <tr>
-                        <th className="px-3.5 py-2.5 font-semibold">Tanggal</th>
-                        <th className="px-3.5 py-2.5 font-semibold">No. Nota / Referensi</th>
-                        <th className="px-3.5 py-2.5 font-semibold">Saluran</th>
-                        <th className="px-3.5 py-2.5 font-semibold">Pelanggan / Mitra / Sekolah</th>
-                        <th className="px-3.5 py-2.5 font-semibold text-right">Omzet Bersih</th>
-                        <th className="px-3.5 py-2.5 font-semibold text-right">HPP</th>
-                        <th className="px-3.5 py-2.5 font-semibold text-right">Laba Kotor</th>
-                        <th className="px-3.5 py-2.5 font-semibold text-right">Margin</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                      {pagedInvoices.length === 0 ? (
-                        <tr>
-                          <td colSpan={8} className="px-4 py-8 text-center text-zinc-500 dark:text-zinc-400">
-                            Belum ada transaksi pada periode ini.
-                          </td>
-                        </tr>
-                      ) : (
-                        pagedInvoices.map((inv) => (
-                          <tr key={`${inv.channel}-${inv.id}`} className="hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40">
-                            <td className="px-3.5 py-2.5 whitespace-nowrap text-zinc-600 dark:text-zinc-400">
-                              {formatDateTime(inv.date)}
-                            </td>
-                            <td className="px-3.5 py-2.5 font-mono font-medium text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
-                              {inv.reference}
-                            </td>
-                            <td className="px-3.5 py-2.5 whitespace-nowrap">
-                              <span
-                                className={`px-2 py-0.5 rounded text-[11px] font-medium ${
-                                  inv.channel === 'pos'
-                                    ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
-                                    : inv.channel === 'consignment'
-                                      ? 'bg-purple-100 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300'
-                                      : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
-                                }`}
-                              >
-                                {inv.channelLabel}
-                              </span>
-                            </td>
-                            <td className="px-3.5 py-2.5 text-zinc-700 dark:text-zinc-300">
-                              {inv.customerName}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
-                              {formatRupiah(inv.netRevenue)}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
-                              {formatRupiah(inv.cogs)}
-                            </td>
-                            <td
-                              className={`px-3.5 py-2.5 text-right font-mono font-semibold whitespace-nowrap ${
-                                inv.grossProfit >= 0
-                                  ? 'text-emerald-700 dark:text-emerald-400'
-                                  : 'text-red-600 dark:text-red-400'
-                              }`}
-                            >
-                              {formatRupiah(inv.grossProfit)}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
-                              {fmtPct(inv.marginPercent)}
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-
-                <TablePagination
-                  totalItems={filteredInvoices.length}
-                  currentPage={invoicePage}
-                  pageSize={DEFAULT_PAGE_SIZE}
-                  onPageChange={setInvoicePage}
-                  itemLabel="nota"
-                />
-              </>
-            ) : (
-              <div className="overflow-x-auto border border-zinc-200/90 dark:border-zinc-800 rounded-xl">
-                <table className="w-full text-xs text-left">
-                  <thead className="bg-zinc-50 dark:bg-zinc-900/70 text-zinc-600 dark:text-zinc-400 border-b border-zinc-200/90 dark:border-zinc-800">
+        {/* TAB 5: OPERATING EXPENSES */}
+        {activeTab === 'expenses' && (
+          <div className="p-4">
+            <div className="overflow-x-auto border border-zinc-200/90 dark:border-zinc-800 rounded-xl">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-zinc-50 dark:bg-zinc-900/70 text-zinc-600 dark:text-zinc-400 border-b border-zinc-200/90 dark:border-zinc-800">
+                  <tr>
+                    <th className="px-3.5 py-2.5 font-semibold">Tanggal</th>
+                    <th className="px-3.5 py-2.5 font-semibold">Kategori Beban</th>
+                    <th className="px-3.5 py-2.5 font-semibold">Sumber Kas</th>
+                    <th className="px-3.5 py-2.5 font-semibold">Keterangan</th>
+                    <th className="px-3.5 py-2.5 font-semibold">Petugas</th>
+                    <th className="px-3.5 py-2.5 font-semibold text-right">Nominal</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                  {report.expenseRecords.length === 0 ? (
                     <tr>
-                      <th className="px-3.5 py-2.5 font-semibold">Tanggal</th>
-                      <th className="px-3.5 py-2.5 font-semibold">Kategori Beban</th>
-                      <th className="px-3.5 py-2.5 font-semibold">Sumber Kas</th>
-                      <th className="px-3.5 py-2.5 font-semibold">Keterangan</th>
-                      <th className="px-3.5 py-2.5 font-semibold">Petugas</th>
-                      <th className="px-3.5 py-2.5 font-semibold text-right">Nominal</th>
+                      <td colSpan={6} className="px-4 py-8 text-center text-zinc-500 dark:text-zinc-400">
+                        {report.isCategoryScoped
+                          ? 'Beban operasional ditampilkan saat filter kategori diset ke "Semua Kategori".'
+                          : 'Tidak ada catatan beban operasional pada periode ini.'}
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                    {report.expenseRecords.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} className="px-4 py-8 text-center text-zinc-500 dark:text-zinc-400">
-                          {report.isCategoryScoped
-                            ? 'Beban operasional ditampilkan saat filter kategori diset ke "Semua Kategori".'
-                            : 'Tidak ada catatan beban operasional pada periode ini.'}
+                  ) : (
+                    report.expenseRecords.map((exp) => (
+                      <tr key={exp.id} className="hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40">
+                        <td className="px-3.5 py-2.5 whitespace-nowrap text-zinc-600 dark:text-zinc-400">
+                          {formatDateTime(exp.createdAt)}
+                        </td>
+                        <td className="px-3.5 py-2.5 font-medium text-zinc-900 dark:text-zinc-100">
+                          {CASH_MOVEMENT_CATEGORY_LABELS[exp.category] || exp.category}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                          {CASH_MOVEMENT_SOURCE_LABELS[exp.source] || exp.source}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-zinc-700 dark:text-zinc-300">
+                          {exp.description || '-'}
+                          {exp.recipient ? ` (${exp.recipient})` : ''}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                          {exp.actorName}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right font-mono font-semibold text-red-600 dark:text-red-400 whitespace-nowrap">
+                          -{formatRupiah(exp.amount)}
                         </td>
                       </tr>
-                    ) : (
-                      report.expenseRecords.map((exp) => (
-                        <tr key={exp.id} className="hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40">
-                          <td className="px-3.5 py-2.5 whitespace-nowrap text-zinc-600 dark:text-zinc-400">
-                            {formatDateTime(exp.createdAt)}
-                          </td>
-                          <td className="px-3.5 py-2.5 font-medium text-zinc-900 dark:text-zinc-100">
-                            {CASH_MOVEMENT_CATEGORY_LABELS[exp.category] || exp.category}
-                          </td>
-                          <td className="px-3.5 py-2.5 text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
-                            {CASH_MOVEMENT_SOURCE_LABELS[exp.source] || exp.source}
-                          </td>
-                          <td className="px-3.5 py-2.5 text-zinc-700 dark:text-zinc-300">
-                            {exp.description || '-'}
-                            {exp.recipient ? ` (${exp.recipient})` : ''}
-                          </td>
-                          <td className="px-3.5 py-2.5 text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
-                            {exp.actorName}
-                          </td>
-                          <td className="px-3.5 py-2.5 text-right font-mono font-semibold text-red-600 dark:text-red-400 whitespace-nowrap">
-                            -{formatRupiah(exp.amount)}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            )}
+                    ))
+                  )}
+                </tbody>
+                {report.expenseRecords.length > 0 && (
+                  <tfoot className="bg-zinc-50 dark:bg-zinc-900/80 border-t border-zinc-200 dark:border-zinc-800 font-semibold text-zinc-900 dark:text-zinc-100">
+                    <tr>
+                      <td colSpan={5} className="px-3.5 py-2.5">
+                        Total Beban Operasional ({formatNumber(report.expenseRecords.length)} catatan)
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono text-red-600 dark:text-red-400 whitespace-nowrap">
+                        -{formatRupiah(report.totalOperatingExpenses)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
+              </table>
+            </div>
           </div>
         )}
       </div>

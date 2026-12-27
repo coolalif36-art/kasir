@@ -1,13 +1,16 @@
 import {
+  APPLIED_TIER_LABELS,
   CASH_MOVEMENT_CATEGORY_LABELS,
   CashMovementCategory,
   CashMovementRecord,
   ConsignmentRecord,
+  PAYMENT_METHOD_LABELS,
   Product,
   ProductType,
   resolveProductType,
   SalesReturnRecord,
   SiplahOrderRecord,
+  SIPLAH_STATUS_LABELS,
   TransactionRecord,
 } from '../types/pos';
 
@@ -39,6 +42,33 @@ export interface ProfitChannelSummary {
   marginPercent: number;
 }
 
+export interface ProfitChannelProductBucket {
+  qty: number;
+  revenue: number;
+  cogs: number;
+  profit: number;
+}
+
+export interface ProfitProductTxEntry {
+  invoiceId: string;
+  date: string;
+  reference: string;
+  channel: 'pos' | 'consignment' | 'siplah';
+  channelLabel: string;
+  customerName: string;
+  branchName: string;
+  qty: number;
+  unit: string;
+  unitPrice: number;
+  discountShare: number;
+  netRevenue: number;
+  unitCost: number;
+  cogs: number;
+  grossProfit: number;
+  marginPercent: number;
+  tierLabel: string;
+}
+
 export interface ProfitProductRow {
   key: string;
   productId: string;
@@ -47,10 +77,16 @@ export interface ProfitProductRow {
   category: string;
   productType: ProductType;
   unit: string;
+  txCount: number;
   qtySold: number;
+  grossRevenue: number;
+  discountOrCommission: number;
   netRevenue: number;
   cogs: number;
   grossProfit: number;
+  avgSellingPrice: number;
+  avgCostPrice: number;
+  profitPerUnit: number;
   marginPercent: number;
   missingCost: boolean;
   channels: {
@@ -58,6 +94,12 @@ export interface ProfitProductRow {
     consignment: number;
     siplah: number;
   };
+  channelStats: {
+    pos: ProfitChannelProductBucket;
+    consignment: ProfitChannelProductBucket;
+    siplah: ProfitChannelProductBucket;
+  };
+  entries: ProfitProductTxEntry[];
 }
 
 export interface ProfitCategoryRow {
@@ -89,6 +131,24 @@ export interface ProfitExpenseCategoryRow {
   amount: number;
 }
 
+export interface ProfitInvoiceLineItem {
+  sku: string;
+  name: string;
+  category: string;
+  unit: string;
+  qty: number;
+  unitPrice: number;
+  grossTotal: number;
+  discountShare: number;
+  netRevenue: number;
+  unitCost: number;
+  cogs: number;
+  grossProfit: number;
+  marginPercent: number;
+  tierLabel: string;
+  missingCost: boolean;
+}
+
 export interface ProfitInvoiceRow {
   id: string;
   date: string;
@@ -97,10 +157,19 @@ export interface ProfitInvoiceRow {
   channelLabel: string;
   customerName: string;
   branchName: string;
+  actorName: string;
+  paymentInfo: string;
+  itemCount: number;
+  totalQty: number;
+  grossRevenue: number;
+  discountOrCommission: number;
+  taxAmount: number;
   netRevenue: number;
   cogs: number;
   grossProfit: number;
   marginPercent: number;
+  hasMissingCost: boolean;
+  items: ProfitInvoiceLineItem[];
 }
 
 export interface ProfitReportResult {
@@ -110,9 +179,9 @@ export interface ProfitReportResult {
   consignment: ProfitChannelSummary;
   siplah: ProfitChannelSummary;
   returnsCount: number;
-  returnsRevenueImpact: number; // positive number representing revenue reduction
-  returnsCogsRecovery: number; // net COGS recovered from good returns minus exchange COGS
-  returnsProfitImpact: number; // positive number reducing gross profit
+  returnsRevenueImpact: number;
+  returnsCogsRecovery: number;
+  returnsProfitImpact: number;
   damagedReturnLoss: number;
   totalTransactions: number;
   totalQtySold: number;
@@ -338,6 +407,7 @@ export function computeProfitReport(params: {
   };
 
   const productMap = new Map<string, ProfitProductRow>();
+  const productInvoiceSets = new Map<string, Set<string>>();
   const categoryMap = new Map<string, ProfitCategoryRow>();
   const timelineMap = new Map<string, ProfitTimelinePoint>();
   const invoiceRows: ProfitInvoiceRow[] = [];
@@ -363,6 +433,11 @@ export function computeProfitReport(params: {
   };
 
   const addProductContribution = (entry: {
+    invoiceId: string;
+    date: string;
+    reference: string;
+    customerName: string;
+    branchName: string;
     productId?: string;
     sku?: string;
     name: string;
@@ -370,10 +445,16 @@ export function computeProfitReport(params: {
     productType: ProductType;
     unit: string;
     qty: number;
+    unitPrice: number;
+    grossTotal: number;
+    discountShare: number;
     revenue: number;
+    unitCost: number;
     cogs: number;
     missingCost: boolean;
+    tierLabel: string;
     channel: 'pos' | 'consignment' | 'siplah';
+    channelLabel: string;
   }) => {
     const key = entry.productId || (entry.sku ? `sku:${entry.sku.toUpperCase()}` : `name:${entry.name.toLowerCase()}`);
     const profit = entry.revenue - entry.cogs;
@@ -387,24 +468,66 @@ export function computeProfitReport(params: {
         category: entry.category,
         productType: entry.productType,
         unit: entry.unit || 'pcs',
+        txCount: 0,
         qtySold: 0,
+        grossRevenue: 0,
+        discountOrCommission: 0,
         netRevenue: 0,
         cogs: 0,
         grossProfit: 0,
+        avgSellingPrice: 0,
+        avgCostPrice: 0,
+        profitPerUnit: 0,
         marginPercent: 0,
         missingCost: false,
         channels: { pos: 0, consignment: 0, siplah: 0 },
+        channelStats: {
+          pos: { qty: 0, revenue: 0, cogs: 0, profit: 0 },
+          consignment: { qty: 0, revenue: 0, cogs: 0, profit: 0 },
+          siplah: { qty: 0, revenue: 0, cogs: 0, profit: 0 },
+        },
+        entries: [],
       };
       productMap.set(key, row);
+      productInvoiceSets.set(key, new Set<string>());
     }
+    const invSet = productInvoiceSets.get(key)!;
+    invSet.add(`${entry.channel}:${entry.invoiceId}`);
+    row.txCount = invSet.size;
     row.qtySold += entry.qty;
+    row.grossRevenue += entry.grossTotal;
+    row.discountOrCommission += entry.discountShare;
     row.netRevenue += entry.revenue;
     row.cogs += entry.cogs;
     row.grossProfit += profit;
     row.channels[entry.channel] += entry.qty;
+    row.channelStats[entry.channel].qty += entry.qty;
+    row.channelStats[entry.channel].revenue += entry.revenue;
+    row.channelStats[entry.channel].cogs += entry.cogs;
+    row.channelStats[entry.channel].profit += profit;
     if (entry.missingCost && entry.qty > 0) {
       row.missingCost = true;
     }
+
+    row.entries.push({
+      invoiceId: entry.invoiceId,
+      date: entry.date,
+      reference: entry.reference,
+      channel: entry.channel,
+      channelLabel: entry.channelLabel,
+      customerName: entry.customerName,
+      branchName: entry.branchName,
+      qty: entry.qty,
+      unit: entry.unit || 'pcs',
+      unitPrice: entry.unitPrice,
+      discountShare: entry.discountShare,
+      netRevenue: entry.revenue,
+      unitCost: entry.unitCost,
+      cogs: entry.cogs,
+      grossProfit: profit,
+      marginPercent: safeMargin(profit, entry.revenue),
+      tierLabel: entry.tierLabel,
+    });
 
     let catRow = categoryMap.get(entry.category);
     if (!catRow) {
@@ -445,6 +568,8 @@ export function computeProfitReport(params: {
       let matchedCogs = 0;
       let matchedQty = 0;
       let matchedAny = false;
+      let hasMissingCost = false;
+      const invoiceItems: ProfitInvoiceLineItem[] = [];
 
       for (const item of items) {
         const prod = resolveProd(item.productId, item.sku);
@@ -458,7 +583,8 @@ export function computeProfitReport(params: {
         if (!matchesCategoryFilter(category, productType, filters.categoryFilter)) continue;
 
         matchedAny = true;
-        const lineGross = Math.max(0, item.lineTotal || item.qty * item.unitPrice);
+        const qty = item.qty || 0;
+        const lineGross = Math.max(0, item.lineTotal || qty * item.unitPrice);
         const share = txSubtotal > 0 ? lineGross / txSubtotal : 0;
         const lineDisc = txDiscount * share;
         const lineNetRev = Math.max(0, lineGross - lineDisc);
@@ -466,32 +592,68 @@ export function computeProfitReport(params: {
           Number.isFinite(item.costPrice) && item.costPrice > 0
             ? item.costPrice
             : prod?.costPrice || 0;
-        const lineCogs = unitCost * (item.qty || 0);
+        const lineCogs = unitCost * qty;
+        const lineProfit = lineNetRev - lineCogs;
+        const itemMissingCost = unitCost <= 0 && qty > 0;
+        if (itemMissingCost) hasMissingCost = true;
+        const tierLabel = item.appliedTier
+          ? APPLIED_TIER_LABELS[item.appliedTier] || 'Eceran'
+          : 'Eceran';
 
         matchedGross += lineGross;
         matchedDisc += lineDisc;
         matchedRev += lineNetRev;
         matchedCogs += lineCogs;
-        matchedQty += item.qty || 0;
+        matchedQty += qty;
+
+        invoiceItems.push({
+          sku: item.sku || prod?.sku || '-',
+          name: item.productName,
+          category,
+          unit: item.unit || prod?.unit || 'pcs',
+          qty,
+          unitPrice: item.unitPrice || (qty > 0 ? lineGross / qty : 0),
+          grossTotal: lineGross,
+          discountShare: lineDisc,
+          netRevenue: lineNetRev,
+          unitCost,
+          cogs: lineCogs,
+          grossProfit: lineProfit,
+          marginPercent: safeMargin(lineProfit, lineNetRev),
+          tierLabel,
+          missingCost: itemMissingCost,
+        });
 
         addProductContribution({
+          invoiceId: tx.id,
+          date: tx.createdAt,
+          reference: tx.invoiceNumber,
+          customerName: tx.memberName || 'Pembeli Umum',
+          branchName: tx.branchName || '-',
           productId: item.productId,
           sku: item.sku || prod?.sku,
           name: item.productName,
           category,
           productType,
           unit: item.unit || prod?.unit || 'pcs',
-          qty: item.qty || 0,
+          qty,
+          unitPrice: item.unitPrice || (qty > 0 ? lineGross / qty : 0),
+          grossTotal: lineGross,
+          discountShare: lineDisc,
           revenue: lineNetRev,
+          unitCost,
           cogs: lineCogs,
-          missingCost: unitCost <= 0,
+          missingCost: itemMissingCost,
+          tierLabel,
           channel: 'pos',
+          channelLabel: 'Kasir POS',
         });
       }
 
       if (!matchedAny) continue;
 
-      // For unfiltered category view, prefer exact invoice totals when items align
+      const finalGross = isCategoryScoped ? matchedGross : txSubtotal;
+      const finalDisc = isCategoryScoped ? matchedDisc : txDiscount;
       const finalNetRev = isCategoryScoped ? matchedRev : Math.max(0, (tx.grandTotal || 0) - txTax);
       const finalCogs = isCategoryScoped
         ? matchedCogs
@@ -507,8 +669,8 @@ export function computeProfitReport(params: {
 
       posSummary.count += 1;
       posSummary.qtySold += matchedQty;
-      posSummary.grossRevenue += isCategoryScoped ? matchedGross : txSubtotal;
-      posSummary.discountOrCommission += isCategoryScoped ? matchedDisc : txDiscount;
+      posSummary.grossRevenue += finalGross;
+      posSummary.discountOrCommission += finalDisc;
       posSummary.netRevenue += finalNetRev;
       posSummary.taxAmount += finalTax;
       posSummary.cogs += finalCogs;
@@ -529,10 +691,19 @@ export function computeProfitReport(params: {
         channelLabel: 'Kasir POS',
         customerName: tx.memberName || 'Pembeli Umum',
         branchName: tx.branchName || '-',
+        actorName: tx.cashierName || '-',
+        paymentInfo: PAYMENT_METHOD_LABELS[tx.paymentMethod] || tx.paymentMethod,
+        itemCount: invoiceItems.length,
+        totalQty: matchedQty,
+        grossRevenue: finalGross,
+        discountOrCommission: finalDisc,
+        taxAmount: finalTax,
         netRevenue: finalNetRev,
         cogs: finalCogs,
         grossProfit: finalProfit,
         marginPercent: safeMargin(finalProfit, finalNetRev),
+        hasMissingCost,
+        items: invoiceItems,
       });
     }
   }
@@ -559,6 +730,8 @@ export function computeProfitReport(params: {
       let matchedCogs = 0;
       let matchedQty = 0;
       let matchedAny = false;
+      let hasMissingCost = false;
+      const invoiceItems: ProfitInvoiceLineItem[] = [];
 
       for (const item of items) {
         if ((item.qtySold || 0) <= 0) continue;
@@ -571,46 +744,83 @@ export function computeProfitReport(params: {
         if (!matchesCategoryFilter(category, productType, filters.categoryFilter)) continue;
 
         matchedAny = true;
-        const lineGross = Math.max(0, item.soldAmount || item.qtySold * item.unitPrice);
+        const qty = item.qtySold;
+        const lineGross = Math.max(0, item.soldAmount || qty * item.unitPrice);
         const lineComm = lineGross * commRate;
         const lineNetRev = Math.max(0, lineGross - lineComm);
-        const unitCost =
+        const baseUnitCost =
           Number.isFinite(item.costPrice) && item.costPrice > 0
             ? item.costPrice
             : prod?.costPrice || 0;
         const mult = Math.max(1, item.baseQtyMultiplier || 1);
-        const lineCogs = unitCost * item.qtySold * mult;
+        const effUnitCost = baseUnitCost * mult;
+        const lineCogs = effUnitCost * qty;
+        const lineProfit = lineNetRev - lineCogs;
+        const itemMissingCost = baseUnitCost <= 0 && qty > 0;
+        if (itemMissingCost) hasMissingCost = true;
+        const tierLabel = `Konsinyasi (Komisi ${c.commissionPercent || 0}%)`;
 
         matchedGross += lineGross;
         matchedComm += lineComm;
         matchedRev += lineNetRev;
         matchedCogs += lineCogs;
-        matchedQty += item.qtySold;
+        matchedQty += qty;
+
+        invoiceItems.push({
+          sku: item.sku || prod?.sku || '-',
+          name: item.name,
+          category,
+          unit: item.unit || prod?.unit || 'pcs',
+          qty,
+          unitPrice: item.unitPrice || (qty > 0 ? lineGross / qty : 0),
+          grossTotal: lineGross,
+          discountShare: lineComm,
+          netRevenue: lineNetRev,
+          unitCost: effUnitCost,
+          cogs: lineCogs,
+          grossProfit: lineProfit,
+          marginPercent: safeMargin(lineProfit, lineNetRev),
+          tierLabel,
+          missingCost: itemMissingCost,
+        });
 
         addProductContribution({
+          invoiceId: c.id,
+          date: effectiveDate,
+          reference: c.consignmentNumber,
+          customerName: c.partnerStoreName,
+          branchName: c.branchName || '-',
           productId: item.productId,
           sku: item.sku || prod?.sku,
           name: item.name,
           category,
           productType,
           unit: item.unit || prod?.unit || 'pcs',
-          qty: item.qtySold,
+          qty,
+          unitPrice: item.unitPrice || (qty > 0 ? lineGross / qty : 0),
+          grossTotal: lineGross,
+          discountShare: lineComm,
           revenue: lineNetRev,
+          unitCost: effUnitCost,
           cogs: lineCogs,
-          missingCost: unitCost <= 0,
+          missingCost: itemMissingCost,
+          tierLabel,
           channel: 'consignment',
+          channelLabel: 'Konsinyasi',
         });
       }
 
       if (!matchedAny) continue;
 
+      const finalGross = isCategoryScoped ? matchedGross : c.grossSoldAmount || matchedGross;
+      const finalComm = isCategoryScoped ? matchedComm : c.commissionAmount || matchedComm;
       const finalNetRev = isCategoryScoped ? matchedRev : Math.max(0, c.netReceivableAmount ?? matchedRev);
       const finalProfit = finalNetRev - matchedCogs;
 
       consignmentSummary.count += 1;
       consignmentSummary.qtySold += matchedQty;
-      consignmentSummary.grossRevenue += isCategoryScoped ? matchedGross : c.grossSoldAmount || matchedGross;
-      consignmentSummary.discountOrCommission += isCategoryScoped ? matchedComm : c.commissionAmount || matchedComm;
+      consignmentSummary.grossRevenue += finalGross;
+      consignmentSummary.discountOrCommission += finalComm;
       consignmentSummary.netRevenue += finalNetRev;
       consignmentSummary.cogs += matchedCogs;
       consignmentSummary.grossProfit += finalProfit;
@@ -630,10 +840,19 @@ export function computeProfitReport(params: {
         channelLabel: 'Konsinyasi',
         customerName: c.partnerStoreName,
         branchName: c.branchName || '-',
+        actorName: c.salesName || c.createdByName || '-',
+        paymentInfo: `Komisi ${c.commissionPercent || 0}%`,
+        itemCount: invoiceItems.length,
+        totalQty: matchedQty,
+        grossRevenue: finalGross,
+        discountOrCommission: finalComm,
+        taxAmount: 0,
         netRevenue: finalNetRev,
         cogs: matchedCogs,
         grossProfit: finalProfit,
         marginPercent: safeMargin(finalProfit, finalNetRev),
+        hasMissingCost,
+        items: invoiceItems,
       });
     }
   }
@@ -653,6 +872,8 @@ export function computeProfitReport(params: {
       let matchedGoodsCogs = 0;
       let matchedQty = 0;
       let matchedAnyItem = false;
+      let hasMissingCost = false;
+      const invoiceItems: ProfitInvoiceLineItem[] = [];
 
       for (const item of order.goodsItems || []) {
         const prod = resolveProd(item.productId, item.sku);
@@ -664,27 +885,62 @@ export function computeProfitReport(params: {
         if (!matchesCategoryFilter(category, productType, filters.categoryFilter)) continue;
 
         matchedAnyItem = true;
-        const lineRev = Math.max(0, item.subtotal || item.qty * item.unitPrice);
+        const qty = item.qty || 0;
+        const lineRev = Math.max(0, item.subtotal || qty * item.unitPrice);
         const mult = Math.max(1, item.baseQtyMultiplier || 1);
-        const unitCost = prod?.costPrice || 0;
-        const lineCogs = unitCost * (item.qty || 0) * mult;
+        const baseUnitCost = prod?.costPrice || 0;
+        const effUnitCost = baseUnitCost * mult;
+        const lineCogs = effUnitCost * qty;
+        const lineProfit = lineRev - lineCogs;
+        const itemMissingCost = baseUnitCost <= 0 && qty > 0;
+        if (itemMissingCost) hasMissingCost = true;
+        const tierLabel = order.marketplace || 'SIPLah';
 
         matchedGoodsRev += lineRev;
         matchedGoodsCogs += lineCogs;
-        matchedQty += item.qty || 0;
+        matchedQty += qty;
+
+        invoiceItems.push({
+          sku: item.sku || prod?.sku || '-',
+          name: item.name,
+          category,
+          unit: item.unit || prod?.unit || 'pcs',
+          qty,
+          unitPrice: item.unitPrice || (qty > 0 ? lineRev / qty : 0),
+          grossTotal: lineRev,
+          discountShare: 0,
+          netRevenue: lineRev,
+          unitCost: effUnitCost,
+          cogs: lineCogs,
+          grossProfit: lineProfit,
+          marginPercent: safeMargin(lineProfit, lineRev),
+          tierLabel,
+          missingCost: itemMissingCost,
+        });
 
         addProductContribution({
+          invoiceId: order.id,
+          date: effectiveDate,
+          reference: order.invoiceNumber,
+          customerName: order.schoolName,
+          branchName: order.branchName || '-',
           productId: item.productId,
           sku: item.sku || prod?.sku,
           name: item.name,
           category,
           productType,
           unit: item.unit || prod?.unit || 'pcs',
-          qty: item.qty || 0,
+          qty,
+          unitPrice: item.unitPrice || (qty > 0 ? lineRev / qty : 0),
+          grossTotal: lineRev,
+          discountShare: 0,
           revenue: lineRev,
+          unitCost: effUnitCost,
           cogs: lineCogs,
-          missingCost: unitCost <= 0,
+          missingCost: itemMissingCost,
+          tierLabel,
           channel: 'siplah',
+          channelLabel: 'SIPLah Sekolah',
         });
       }
 
@@ -692,6 +948,26 @@ export function computeProfitReport(params: {
       const siplahTax = isCategoryScoped
         ? 0
         : Math.max(0, (order.servicePpn || 0) + (order.goodsPpn || 0));
+
+      if (serviceFee > 0) {
+        invoiceItems.push({
+          sku: 'JASA-SIPLAH',
+          name: `Biaya Jasa Pengadaan SIPLah (${order.poEntries?.length || 0} PO)`,
+          category: 'Jasa SIPLah',
+          unit: 'paket',
+          qty: 1,
+          unitPrice: serviceFee,
+          grossTotal: serviceFee,
+          discountShare: 0,
+          netRevenue: serviceFee,
+          unitCost: 0,
+          cogs: 0,
+          grossProfit: serviceFee,
+          marginPercent: 100,
+          tierLabel: order.marketplace || 'SIPLah',
+          missingCost: false,
+        });
+      }
 
       if (!matchedAnyItem && serviceFee <= 0) continue;
 
@@ -721,10 +997,19 @@ export function computeProfitReport(params: {
         channelLabel: 'SIPLah Sekolah',
         customerName: order.schoolName,
         branchName: order.branchName || '-',
+        actorName: order.marketingName || order.createdByName || '-',
+        paymentInfo: `${order.marketplace} · ${SIPLAH_STATUS_LABELS[order.status] || order.status}`,
+        itemCount: invoiceItems.length,
+        totalQty: matchedQty,
+        grossRevenue: orderNetRev,
+        discountOrCommission: 0,
+        taxAmount: siplahTax,
         netRevenue: orderNetRev,
         cogs: matchedGoodsCogs,
         grossProfit: orderProfit,
         marginPercent: safeMargin(orderProfit, orderNetRev),
+        hasMissingCost,
+        items: invoiceItems,
       });
     }
   }
@@ -802,7 +1087,6 @@ export function computeProfitReport(params: {
   const returnsProfitImpact = returnsRevenueImpact - returnsCogsRecovery;
 
   // 5. Operating Expenses (Cash Movements)
-  // Operating expenses are store-wide overhead; included when viewing all channels & all categories
   const expenseMap = new Map<CashMovementCategory, ProfitExpenseCategoryRow>();
   const expenseRecords: CashMovementRecord[] = [];
   let totalOperatingExpenses = 0;
@@ -838,7 +1122,6 @@ export function computeProfitReport(params: {
     }
   }
 
-  // Finalize channel margins
   posSummary.marginPercent = safeMargin(posSummary.grossProfit, posSummary.netRevenue);
   consignmentSummary.marginPercent = safeMargin(
     consignmentSummary.grossProfit,
@@ -867,13 +1150,19 @@ export function computeProfitReport(params: {
   const netProfit = totalGrossProfit - totalOperatingExpenses;
   const netMarginPercent = safeMargin(netProfit, totalNetRevenue);
 
-  // Finalize products
-  const productRows: ProfitProductRow[] = Array.from(productMap.values()).map((r) => ({
-    ...r,
-    marginPercent: safeMargin(r.grossProfit, r.netRevenue),
-  }));
+  // Finalize products with unit economics & sorted transaction history
+  const productRows: ProfitProductRow[] = Array.from(productMap.values()).map((r) => {
+    const qty = r.qtySold > 0 ? r.qtySold : 1;
+    r.entries.sort((a, b) => b.date.localeCompare(a.date));
+    return {
+      ...r,
+      avgSellingPrice: r.qtySold > 0 ? r.netRevenue / qty : 0,
+      avgCostPrice: r.qtySold > 0 ? r.cogs / qty : 0,
+      profitPerUnit: r.qtySold > 0 ? r.grossProfit / qty : 0,
+      marginPercent: safeMargin(r.grossProfit, r.netRevenue),
+    };
+  });
 
-  // Count distinct items per category & compute Buku vs ATK split
   const categoryItemCounts = new Map<string, number>();
   const bookSummary = { revenue: 0, cogs: 0, profit: 0, qty: 0, marginPercent: 0 };
   const atkSummary = { revenue: 0, cogs: 0, profit: 0, qty: 0, marginPercent: 0 };
